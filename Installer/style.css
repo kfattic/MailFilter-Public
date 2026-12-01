@@ -1,0 +1,14 @@
+body { font: 15px/1.5 -apple-system, "Helvetica Neue", sans-serif; color: #1d1d1f; margin: 4px 22px 12px 12px; }
+h1 { font-size: 22px; margin: 4px 0 2px; }
+.sub { color: #6e6e73; font-size: 14px; margin: 0 0 14px; }
+h2 { font-size: 15px; margin: 16px 0 6px; }
+p, li { margin: 0 0 8px; }
+ul { padding-left: 20px; margin: 0; }
+.head { display: flex; align-items: center; gap: 14px; }
+.head img { width: 64px; height: 64px; }
+code { font: 13px Menlo, monospace; background: #f2f2f5; padding: 1px 4px; border-radius: 4px; }
+@media (prefers-color-scheme: dark) {
+  body { color: #f5f5f7; }
+  .sub { color: #a1a1a6; }
+  code { background: #2c2c2e; }
+}

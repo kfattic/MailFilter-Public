@@ -1,0 +1,1599 @@
+import AppKit
+import Foundation
+import MailFilterCore
+import Observation
+import ServiceManagement
+
+public struct DailyFilterStat: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let count: Int
+    public let isToday: Bool
+}
+
+public struct DailyAccuracyStat: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let percent: Int
+    public let totalAI: Int
+}
+
+public struct AccountStat: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let tag: String
+    public let count: Int
+}
+
+public enum SenderBehaviorMode: String, CaseIterable, Sendable {
+    case smartNote
+    case alwaysKeep
+    case alwaysFilter
+}
+
+@MainActor
+@Observable
+public final class Engine {
+    public static let shared = Engine()
+
+    public var dryRun: Bool = true
+    public var paused: Bool = false
+    public var isScanning: Bool = false
+    public private(set) var isMovingQueued: Bool = false
+    public var lastScanDate: Date?
+    public var statusLine: String = "Ready"
+    public var aiAvailable: Bool = false
+    public var aiStatusLabel: String = "Checking AI…"
+
+    public var pollIntervalSeconds: Int = 60
+    public var protectRepliedThreads: Bool = true
+    public var ollamaFallbackEnabled: Bool = false
+    public var ollamaModel: String = "llama3.2"
+    public var maxMessagesPerAccount: Int = 25
+    public var maxAgeHours: Int = 72
+    public var includeMessageBody: Bool = false
+
+    public var accounts: [AccountConfig] = [] {
+        didSet { persistSettingsIfReady() }
+    }
+    public var rules: [FilterRule] = FilterRule.defaults {
+        didSet { persistSettingsIfReady() }
+    }
+    public var alwaysAllow: [String] = [] {
+        didSet { persistSettingsIfReady() }
+    }
+    public var alwaysFilterSenders: [String] = [] {
+        didSet { persistSettingsIfReady() }
+    }
+    public var nuancedDomains: [String] = [] {
+        didSet { persistSettingsIfReady() }
+    }
+    public var trainedExamples: [TrainedExample] = [] {
+        didSet {
+            recomputeCounts()
+            persistSettingsIfReady()
+        }
+    }
+    public var senderNotes: [SenderNote] = [] {
+        didSet {
+            recomputeCounts()
+            persistSettingsIfReady()
+        }
+    }
+    public var decisions: [FilterDecision] = [] {
+        didSet { recomputeCounts() }
+    }
+
+    public private(set) var todayFilteredDecisions: [FilterDecision] = []
+    public private(set) var todayTotalCount: Int = 0
+    public private(set) var todayFilteredByAccount: [AccountStat] = []
+    public private(set) var weekFilteredTotal: Int = 0
+    public private(set) var weekDailyStats: [DailyFilterStat] = []
+    public private(set) var wouldMoveCount: Int = 0
+    public private(set) var pendingFlaggedCount: Int = 0
+    public private(set) var pendingTargetFoldersSummary: String = "Junk"
+    public private(set) var knownSendersCount: Int = 0
+
+    public private(set) var ruleDecisionCount: Int = 0
+    public private(set) var aiDecisionCount: Int = 0
+    public private(set) var aiNoteDecisionCount: Int = 0
+    public private(set) var aiAgreementPercent: Int = 100
+    public private(set) var aiTotalEvaluated: Int = 0
+    public private(set) var aiOverrideCount: Int = 0
+    public private(set) var avgAILatencyMs: Int = 0
+    public private(set) var aiDailyAgreementTrend: [DailyAccuracyStat] = []
+
+    public private(set) var activeAlert: AppAlert?
+    public var dismissedAlertID: String?
+    public var visibleAlert: AppAlert? {
+        guard let activeAlert, dismissedAlertID != activeAlert.id else { return nil }
+        return activeAlert
+    }
+
+    public var lastMailKitTriggerDate: Date?
+    public var mailKitTriggerCount: Int = 0
+    public var launchAtLogin: Bool = false
+    public var launchAtLoginNeedsApproval: Bool = false
+    public var launchAtLoginStatusText: String = ""
+
+    private let store: FilterStore
+    private let mailBridge: any MailBridging
+    private let classifier: any Classifying
+    private let dropBoxDirectory: URL?
+    private let knownSenders = KnownSenders()
+    private var cachedKnownSenders: Set<String> = []
+    private var lastKnownSendersRefresh: Date?
+    private var seenMessageIDs: Set<String> = []
+    private var seenOrder: [String] = []
+    private var inFlightMessageIDs: Set<String> = []
+    private var bodyAttempts: [String: Int] = [:]
+    private var timerTask: Task<Void, Never>?
+    private var queueRetryTask: Task<Void, Never>?
+    private var queuedFlushTask: Task<Void, Never>?
+    private var persistTask: Task<Void, Never>?
+    private var backoffUntilByAccount: [String: Date] = [:]
+    private var mailKitObserver: NSObjectProtocol?
+    private var isBootstrapped = false
+
+    public init(
+        store: FilterStore = FilterStore(),
+        mailBridge: any MailBridging = MailBridge(),
+        classifier: any Classifying = AIClassifier(),
+        dropBoxDirectory: URL? = nil
+    ) {
+        self.store = store
+        self.mailBridge = mailBridge
+        self.classifier = classifier
+        self.dropBoxDirectory = dropBoxDirectory
+    }
+
+    public func start() {
+        guard !isBootstrapped else { return }
+        let state = store.load()
+        let hadLegacyErrors = state.decisions.contains { $0.status == .error }
+        applyLoadedState(state)
+        isBootstrapped = true
+        if hadLegacyErrors {
+            persistState()
+        }
+        refreshAIAvailability()
+        refreshLaunchAtLoginStatus()
+        startPollingLoop()
+        startQueueRetryLoop()
+        startMailKitListener()
+        Task {
+            await drainMailKitDropBox()
+        }
+        if !autoRetryCandidates().isEmpty {
+            scheduleQueuedMoveFlush(delaySeconds: 3)
+        }
+    }
+
+    public func flushStateSync() {
+        persistTask?.cancel()
+        persistTask = nil
+        let state = PersistedState(
+            settings: currentSettings(),
+            decisions: decisions,
+            seenMessageIDs: seenOrder,
+            lastScanDate: lastScanDate
+        )
+        try? store.save(state)
+    }
+
+    public func refreshKnownSenders(requestContactsPrompt: Bool) async {
+        if requestContactsPrompt {
+            _ = await KnownSenders.requestContactsAccessIfNeeded()
+        }
+        // Contacts-only (instant, 0 AppleEvents to Mail.app so Mail is never blocked or relaunched).
+        await knownSenders.rebuild(sentRecipients: [])
+        cachedKnownSenders = await knownSenders.snapshot()
+        knownSendersCount = cachedKnownSenders.count
+        lastKnownSendersRefresh = Date()
+        store.appendLog("ALLOW rebuilt known contacts count=\(knownSendersCount)")
+    }
+
+    public func clearPendingQueue() {
+        var cleared = 0
+        for idx in decisions.indices where (decisions[idx].status == .wouldMove || decisions[idx].status == .error) && decisions[idx].notFoundInInbox != true {
+            decisions[idx].notFoundInInbox = true
+            decisions[idx].autoMoveAttempts = 5
+            decisions[idx].reason = "Cleared from queue by you"
+            cleared += 1
+        }
+        if cleared > 0 {
+            persistState()
+            clearAlert()
+            statusLine = "Cleared \(cleared) queued item(s)"
+            store.appendLog("QUEUE cleared count=\(cleared)")
+        }
+    }
+
+    public func dismissActiveAlert() {
+        dismissedAlertID = activeAlert?.id
+        updateDockBadge()
+    }
+
+    public func retryActiveAlert() async {
+        clearAlert()
+        if !autoRetryCandidates().isEmpty {
+            await processPendingMoves(manual: false)
+        } else {
+            await scanNow(manual: true)
+        }
+        if !pendingRestoreCandidates().isEmpty {
+            await processPendingRestores()
+        }
+    }
+
+    public func openMailApp() {
+        let url = URL(fileURLWithPath: "/System/Applications/Mail.app")
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        clearAlert(idPrefix: "mail-not-running")
+    }
+
+    private func setAlert(_ alert: AppAlert) {
+        if let existing = activeAlert, existing.id == alert.id {
+            var updated = alert
+            updated.firstSeenAt = existing.firstSeenAt
+            activeAlert = updated
+        } else {
+            activeAlert = alert
+            dismissedAlertID = nil
+        }
+        updateDockBadge()
+    }
+
+    private func clearAlert(idPrefix: String? = nil) {
+        if let idPrefix {
+            guard activeAlert?.id.hasPrefix(idPrefix) == true else { return }
+        }
+        activeAlert = nil
+        dismissedAlertID = nil
+        updateDockBadge()
+    }
+
+    private func updateDockBadge() {
+        guard NSApp != nil else { return }
+        guard let alert = visibleAlert else {
+            NSApp.dockTile.badgeLabel = nil
+            return
+        }
+        switch alert.severity {
+        case .critical:
+            NSApp.dockTile.badgeLabel = "!"
+        case .warning:
+            NSApp.dockTile.badgeLabel = Date().timeIntervalSince(alert.firstSeenAt) >= 120 ? "!" : nil
+        }
+    }
+
+    public func refreshLaunchAtLoginStatus() {
+        switch SMAppService.mainApp.status {
+        case .enabled:
+            launchAtLogin = true
+            launchAtLoginNeedsApproval = false
+            launchAtLoginStatusText = "Active in System Settings → Login Items"
+        case .requiresApproval:
+            launchAtLogin = true
+            launchAtLoginNeedsApproval = true
+            launchAtLoginStatusText = "Needs approval in System Settings → Login Items"
+        case .notRegistered, .notFound:
+            launchAtLogin = false
+            launchAtLoginNeedsApproval = false
+            launchAtLoginStatusText = "Off"
+        @unknown default:
+            launchAtLogin = false
+            launchAtLoginNeedsApproval = false
+            launchAtLoginStatusText = "Off"
+        }
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            store.appendLog("LOGIN Launch at login \(enabled ? "enabled" : "disabled")")
+        } catch {
+            store.appendLog("WARN  login item: \(error.localizedDescription)")
+        }
+        refreshLaunchAtLoginStatus()
+    }
+
+    public func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    private func applyLoadedState(_ state: PersistedState) {
+        dryRun = state.settings.dryRun
+        paused = state.settings.paused
+        pollIntervalSeconds = state.settings.pollIntervalSeconds
+        protectRepliedThreads = state.settings.protectRepliedThreads
+        ollamaFallbackEnabled = state.settings.ollamaFallbackEnabled
+        ollamaModel = state.settings.ollamaModel
+        maxMessagesPerAccount = state.settings.maxMessagesPerAccount
+        maxAgeHours = state.settings.maxAgeHours
+        includeMessageBody = state.settings.includeMessageBody
+        accounts = state.settings.accounts
+        rules = state.settings.rules.isEmpty ? FilterRule.defaults : state.settings.rules
+        alwaysAllow = state.settings.alwaysAllow
+        alwaysFilterSenders = state.settings.alwaysFilterSenders
+        nuancedDomains = state.settings.nuancedDomains
+        trainedExamples = state.settings.trainedExamples
+        senderNotes = state.settings.senderNotes
+        decisions = Array(state.decisions.prefix(2000)).map { item in
+            guard item.status == .error else { return item }
+            var copy = item
+            copy.status = .wouldMove
+            copy.reason = "Flagged to move (move manually or clear)"
+            return copy
+        }
+        seenOrder = state.seenMessageIDs
+        seenMessageIDs = Set(state.seenMessageIDs)
+        lastScanDate = state.lastScanDate
+        recomputeCounts()
+    }
+
+    public func refreshAIAvailability() {
+        let info = AIClassifier.availabilitySummary()
+        aiAvailable = info.available
+        aiStatusLabel = info.label
+    }
+
+    public func setDryRun(_ value: Bool) {
+        guard dryRun != value else { return }
+        dryRun = value
+        persistState()
+        store.appendLog("MODE  \(value ? "Dry Run ON" : "Auto-Move ON")")
+    }
+
+    public func togglePaused() {
+        paused.toggle()
+        persistState()
+        statusLine = paused ? "Paused" : "Ready"
+        store.appendLog("STATE \(paused ? "Paused" : "Resumed")")
+    }
+
+    public func setPollInterval(_ seconds: Int) {
+        guard pollIntervalSeconds != seconds else { return }
+        pollIntervalSeconds = seconds
+        persistState()
+        startPollingLoop()
+    }
+
+    public func setMaxAgeHours(_ hours: Int) {
+        guard maxAgeHours != hours else { return }
+        maxAgeHours = hours
+        persistState()
+    }
+
+    public func setMaxMessagesPerAccount(_ count: Int) {
+        guard maxMessagesPerAccount != count else { return }
+        maxMessagesPerAccount = count
+        persistState()
+    }
+
+    public func setIncludeMessageBody(_ value: Bool) {
+        guard includeMessageBody != value else { return }
+        includeMessageBody = value
+        persistState()
+    }
+
+    public func setProtectRepliedThreads(_ value: Bool) {
+        protectRepliedThreads = value
+        persistState()
+    }
+
+    public func setOllamaFallback(_ enabled: Bool) {
+        ollamaFallbackEnabled = enabled
+        persistState()
+    }
+
+    public func openLogFile() {
+        try? store.ensureDirectory()
+        if !FileManager.default.fileExists(atPath: store.logURL.path) {
+            store.appendLog("LOG   opened")
+        }
+        NSWorkspace.shared.open(store.logURL)
+    }
+
+    public func refreshAccountsFromMail() async {
+        let run = RunLog("discoverAccounts", store: store)
+        var outcome = "stopped early"
+        defer { run.finish(outcome) }
+
+        guard mailBridge.isMailRunning() else {
+            statusLine = "Open Mail.app to detect accounts"
+            outcome = "Mail.app not running"
+            setAlert(AppAlert.friendly(accountTag: nil, rawError: "Mail.app is not running"))
+            return
+        }
+        statusLine = "Loading Mail accounts…"
+        do {
+            let discovered = try await mailBridge.discoverAccounts()
+            mergeDiscoveredAccounts(discovered)
+            persistState()
+            clearAlert()
+            statusLine = "Found \(accounts.count) Mail account(s)"
+            outcome = "found \(accounts.count)"
+        } catch {
+            let msg = error.localizedDescription
+            statusLine = "Mail error: \(msg)"
+            outcome = "error: \(msg)"
+            setAlert(AppAlert.friendly(accountTag: nil, rawError: msg))
+            store.appendLog("ERROR discoverAccounts: \(msg)")
+        }
+    }
+
+    public func rescanRecent() async {
+        let userDecidedIDs = Set(decisions.filter(\.isUserOverridden).map(\.messageID))
+        seenMessageIDs = userDecidedIDs
+        seenOrder = Array(userDecidedIDs)
+        backoffUntilByAccount.removeAll()
+        bodyAttempts.removeAll()
+        await scanNow(manual: true)
+    }
+
+    public func scanNow(manual: Bool = true) async {
+        guard !isScanning else { return }
+        if manual {
+            backoffUntilByAccount.removeAll()
+        } else if let until = backoffUntilByAccount["__discover__"], Date() < until {
+            return
+        }
+
+        let run = RunLog("scan \(manual ? "manual" : "auto")", store: store)
+        var outcome = "stopped early"
+        defer { run.finish(outcome) }
+
+        refreshAIAvailability()
+        guard mailBridge.isMailRunning() else {
+            statusLine = "Waiting for Mail.app"
+            outcome = "Mail.app not running"
+            if manual {
+                setAlert(AppAlert.friendly(accountTag: nil, rawError: "Mail.app is not running"))
+            }
+            return
+        }
+        guard aiAvailable || ollamaFallbackEnabled else {
+            statusLine = "Waiting for Apple Intelligence (\(aiStatusLabel))"
+            outcome = "AI unavailable: \(aiStatusLabel)"
+            return
+        }
+
+        isScanning = true
+        statusLine = "Checking Mail.app…"
+        defer { isScanning = false }
+
+        if accounts.isEmpty {
+            do {
+                let discovered = try await mailBridge.discoverAccounts()
+                mergeDiscoveredAccounts(discovered)
+                backoffUntilByAccount["__discover__"] = nil
+                clearAlert(idPrefix: "error-")
+                clearAlert(idPrefix: "timeout-")
+            } catch {
+                let msg = error.localizedDescription
+                statusLine = "Mail busy: \(msg)"
+                outcome = "account discovery failed"
+                setAlert(AppAlert.friendly(accountTag: nil, rawError: msg))
+                store.appendLog("ERROR discoverAccounts: \(msg)")
+                backoffUntilByAccount["__discover__"] = Date().addingTimeInterval(900)
+                return
+            }
+        }
+
+        let settingsSnapshot = currentSettings()
+        var newlyScored = 0
+        var movedOrWouldMove = 0
+        var hadAccountError = false
+        var lastErrorLine = ""
+
+        for account in settingsSnapshot.accounts where account.enabled {
+            if !manual, let until = backoffUntilByAccount[account.id], Date() < until {
+                continue
+            }
+
+            statusLine = "Reading \(account.shortTag) headers…"
+            let fetchLimit = manual ? settingsSnapshot.maxMessagesPerAccount : min(settingsSnapshot.maxMessagesPerAccount, 15)
+            let skipIDs = Array(seenOrder.suffix(50))
+
+            do {
+                let headers = try await mailBridge.fetchRecentInboxHeaders(
+                    accountName: account.id,
+                    maxCount: fetchLimit,
+                    maxAgeHours: settingsSnapshot.maxAgeHours,
+                    skipIDs: skipIDs
+                )
+                backoffUntilByAccount[account.id] = nil
+                clearAlert(idPrefix: "timeout-\(account.shortTag)")
+                clearAlert(idPrefix: "error-\(account.shortTag)")
+                clearAlert(idPrefix: "mail-not-running")
+                let unseen = headers.filter { !seenMessageIDs.contains($0.messageID) }
+                var toMoveIDs: [String] = []
+
+                for (index, var msg) in unseen.enumerated() {
+                    guard claim(msg.messageID) else { continue }
+                    defer { release(msg.messageID) }
+
+                    statusLine = "Scoring \(index + 1)/\(unseen.count) (\(account.shortTag))…"
+                    guard let snippet = await snippetIfNeeded(for: msg, account: account, settings: settingsSnapshot) else {
+                        if (bodyAttempts[msg.messageID] ?? 0) >= 3 {
+                            let fallbackDecision = FilterDecision(
+                                messageID: msg.messageID,
+                                accountName: account.id,
+                                accountTag: account.shortTag,
+                                senderName: msg.senderName,
+                                senderEmail: msg.senderEmail,
+                                subject: msg.subject,
+                                receivedAt: msg.receivedAt,
+                                status: .kept,
+                                matchedRule: nil,
+                                reason: "Kept: body unavailable for nuanced sender",
+                                confidence: 100,
+                                destinationFolder: account.destinationFolder,
+                                engineUsed: "Rule Bypass",
+                                latencyMs: 0,
+                                decisionNote: "Kept safely after 3 attempts to read body",
+                                usedNuancedContext: PromptBuilder.isNuancedSender(msg.senderEmail, settings: settingsSnapshot)
+                            )
+                            upsertDecision(fallbackDecision)
+                            markSeen(msg.messageID)
+                            bodyAttempts[msg.messageID] = nil
+                            newlyScored += 1
+                            schedulePersistState()
+                        }
+                        continue
+                    }
+                    msg.snippet = snippet
+
+                    guard let decision = await classifyOnly(message: msg, account: account, settings: settingsSnapshot) else {
+                        continue
+                    }
+                    upsertDecision(decision)
+                    markSeen(msg.messageID)
+                    newlyScored += 1
+                    if decision.status == .wouldMove {
+                        toMoveIDs.append(decision.messageID)
+                        if settingsSnapshot.dryRun {
+                            movedOrWouldMove += 1
+                        }
+                    }
+                    schedulePersistState()
+                }
+
+                if !settingsSnapshot.dryRun && !toMoveIDs.isEmpty {
+                    isMovingQueued = true
+                    defer { isMovingQueued = false }
+                    var remaining = toMoveIDs
+                    while !remaining.isEmpty {
+                        statusLine = "Moving \(remaining.count) filtered (\(account.shortTag))…"
+                        do {
+                            let expectedMax = min(remaining.count, 25)
+                            let moved = try await mailBridge.moveMessagesBatch(
+                                messageIDs: remaining,
+                                accountName: account.id,
+                                fromMailbox: "INBOX",
+                                toMailbox: account.destinationFolder,
+                                maxMoves: 25,
+                                scanWindow: 60,
+                                timeoutSeconds: 25
+                            )
+                            let movedSet = Set(moved)
+                            for idx in decisions.indices where movedSet.contains(decisions[idx].messageID) && decisions[idx].status == .wouldMove {
+                                decisions[idx].status = .moved
+                                decisions[idx].autoMoveAttempts = nil
+                                decisions[idx].autoMoveFirstTry = nil
+                            }
+                            remaining.removeAll { movedSet.contains($0) }
+                            movedOrWouldMove += moved.count
+                            schedulePersistState()
+                            if !moved.isEmpty {
+                                store.appendLog("MOVED [\(account.shortTag)] batch count=\(moved.count) -> \(account.destinationFolder)")
+                            }
+                            if moved.count < expectedMax {
+                                if !remaining.isEmpty {
+                                    markNotFoundInInbox(ids: remaining, accountName: account.id)
+                                }
+                                break
+                            }
+                            if !remaining.isEmpty {
+                                try? await Task.sleep(for: .milliseconds(300))
+                            }
+                        } catch {
+                            hadAccountError = true
+                            lastErrorLine = "\(account.shortTag) move queued: \(error.localizedDescription)"
+                            markRemainingForAutoRetry(ids: remaining, accountName: account.id)
+                            setAlert(AppAlert.friendly(accountTag: account.shortTag, rawError: error.localizedDescription))
+                            store.appendLog("WARN  move defer [\(account.shortTag)]: \(error.localizedDescription)")
+                            backoffUntilByAccount[account.id] = Date().addingTimeInterval(300)
+                            break
+                        }
+                    }
+                }
+            } catch {
+                hadAccountError = true
+                lastErrorLine = "\(account.shortTag) busy: \(error.localizedDescription)"
+                setAlert(AppAlert.friendly(accountTag: account.shortTag, rawError: error.localizedDescription))
+                store.appendLog("ERROR scan \(account.shortTag): \(error.localizedDescription)")
+                backoffUntilByAccount[account.id] = Date().addingTimeInterval(600)
+            }
+        }
+
+        lastScanDate = Date()
+        persistState()
+
+        if hadAccountError && newlyScored == 0 {
+            statusLine = lastErrorLine
+        } else if newlyScored == 0 {
+            statusLine = decisions.isEmpty ? "No recent Inbox messages" : "Up to date (0 new)"
+        } else if dryRun {
+            statusLine = "Checked \(newlyScored) · \(movedOrWouldMove) would move"
+        } else {
+            statusLine = "Checked \(newlyScored) · \(movedOrWouldMove) moved"
+        }
+
+        outcome = "checked \(newlyScored), \(movedOrWouldMove) \(dryRun ? "would move" : "moved")\(hadAccountError ? ", with account errors" : "")"
+    }
+
+    public func keepInInbox(_ decision: FilterDecision, alsoAllowSender: Bool = false) async {
+        guard let idx = decisions.firstIndex(where: { $0.id == decision.id }) else { return }
+        let run = RunLog("keep", store: store)
+        var outcome = "stopped early"
+        defer { run.finish(outcome) }
+
+        var updated = decisions[idx]
+        let wasMoved = (updated.status == .moved)
+
+        updated.status = wasMoved ? .undone : .kept
+        updated.userOverride = true
+        updated.autoMoveAttempts = nil
+        updated.autoMoveFirstTry = nil
+        updated.notFoundInInbox = nil
+        updated.reason = wasMoved ? "Restoring to Inbox…" : (alsoAllowSender ? "Kept & allowed by you" : "Kept by you")
+        decisions[idx] = updated
+
+        let senderKey = updated.senderEmail.isEmpty ? updated.senderName : updated.senderEmail
+        trainedExamples.insert(
+            TrainedExample(sender: senderKey, subject: updated.subject, verdict: .keep),
+            at: 0
+        )
+        let cleanEmail = updated.senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !cleanEmail.isEmpty {
+            alwaysFilterSenders.removeAll { $0.caseInsensitiveCompare(cleanEmail) == .orderedSame }
+        }
+        let hasNote = PromptBuilder.matchingSenderNote(for: updated.senderEmail, in: senderNotes) != nil
+        if alsoAllowSender, !hasNote, !cleanEmail.isEmpty,
+           !alwaysAllow.contains(where: { $0.caseInsensitiveCompare(cleanEmail) == .orderedSame }) {
+            alwaysAllow.append(cleanEmail)
+        }
+        persistState()
+        store.appendLog("KEEP  [\(updated.accountTag)] \(updated.logRef) allow=\(alsoAllowSender)")
+
+        guard wasMoved else {
+            outcome = "kept"
+            return
+        }
+        do {
+            try await mailBridge.moveMessage(
+                messageID: updated.messageID,
+                accountName: updated.accountName,
+                fromMailbox: updated.destinationFolder,
+                toMailbox: "INBOX",
+                scanWindow: 250,
+                timeoutSeconds: 30
+            )
+            if let liveIdx = decisions.firstIndex(where: { $0.id == decision.id }) {
+                decisions[liveIdx].reason = "Restored to Inbox"
+                decisions[liveIdx].restoreAttempts = nil
+                decisions[liveIdx].restoreFirstTry = nil
+            }
+            persistState()
+            clearAlert()
+            statusLine = "Restored to Inbox"
+            outcome = "restored"
+        } catch {
+            if let liveIdx = decisions.firstIndex(where: { $0.id == decision.id }) {
+                decisions[liveIdx].reason = "Kept & allowed (restore retrying…)"
+                decisions[liveIdx].restoreAttempts = 1
+                decisions[liveIdx].restoreFirstTry = Date()
+            }
+            persistState()
+            setAlert(AppAlert.friendly(accountTag: updated.accountTag, rawError: error.localizedDescription))
+            statusLine = "Kept & allowed (restore retrying…)"
+            store.appendLog("ERROR restore \(updated.logRef): \(error.localizedDescription)")
+            outcome = "restore deferred"
+        }
+    }
+
+    public func filterNow(_ decision: FilterDecision) async {
+        guard let idx = decisions.firstIndex(where: { $0.id == decision.id }) else { return }
+        var updated = decisions[idx]
+        let senderKey = updated.senderEmail.isEmpty ? updated.senderName : updated.senderEmail
+        trainedExamples.insert(
+            TrainedExample(sender: senderKey, subject: updated.subject, verdict: .filter),
+            at: 0
+        )
+        if !updated.senderEmail.isEmpty {
+            alwaysAllow.removeAll { $0.caseInsensitiveCompare(updated.senderEmail) == .orderedSame }
+        }
+
+        updated.status = .wouldMove
+        updated.userOverride = true
+        updated.notFoundInInbox = nil
+        updated.reason = "Queued to filter by you"
+        if !dryRun {
+            updated.autoMoveAttempts = 1
+            updated.autoMoveFirstTry = Date()
+        }
+        decisions[idx] = updated
+        persistState()
+        store.appendLog("TRAIN [\(updated.accountTag)] \(updated.logRef) filter")
+        scheduleQueuedMoveFlush(delaySeconds: 1.5)
+    }
+
+    public func saveSenderBehavior(decision: FilterDecision, mode: SenderBehaviorMode, noteText: String) async {
+        let cleanEmail = decision.senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = cleanEmail.isEmpty ? decision.senderName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : cleanEmail
+        guard !key.isEmpty else { return }
+
+        let cleanedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch mode {
+        case .smartNote:
+            alwaysAllow.removeAll { $0.caseInsensitiveCompare(key) == .orderedSame }
+            alwaysFilterSenders.removeAll { $0.caseInsensitiveCompare(key) == .orderedSame }
+            if !cleanedNote.isEmpty {
+                if let idx = senderNotes.firstIndex(where: { $0.sender.caseInsensitiveCompare(key) == .orderedSame }) {
+                    senderNotes[idx].note = cleanedNote
+                    senderNotes[idx].displayName = decision.senderName
+                    senderNotes[idx].updatedAt = Date()
+                } else {
+                    senderNotes.insert(
+                        SenderNote(sender: key, displayName: decision.senderName, note: cleanedNote),
+                        at: 0
+                    )
+                }
+            }
+            if let idx = decisions.firstIndex(where: { $0.id == decision.id }) {
+                decisions[idx].engineUsed = "AI + Note"
+                decisions[idx].usedNuancedContext = true
+                decisions[idx].decisionNote = "Smart Note saved — AI inspects each email for this sender"
+            }
+            persistState()
+            statusLine = "Saved Smart Note for \(decision.senderName)"
+            store.appendLog("NOTE  [\(decision.accountTag)] \(decision.logRef) saved")
+        case .alwaysKeep:
+            senderNotes.removeAll { $0.sender.caseInsensitiveCompare(key) == .orderedSame }
+            alwaysFilterSenders.removeAll { $0.caseInsensitiveCompare(key) == .orderedSame }
+            if !cleanEmail.isEmpty,
+               !alwaysAllow.contains(where: { $0.caseInsensitiveCompare(cleanEmail) == .orderedSame }) {
+                alwaysAllow.append(cleanEmail)
+            }
+            await keepInInbox(decision, alsoAllowSender: true)
+        case .alwaysFilter:
+            senderNotes.removeAll { $0.sender.caseInsensitiveCompare(key) == .orderedSame }
+            alwaysAllow.removeAll { $0.caseInsensitiveCompare(key) == .orderedSame }
+            if !alwaysFilterSenders.contains(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) {
+                alwaysFilterSenders.append(key)
+            }
+            await filterNow(decision)
+        }
+    }
+
+    public func removeAlwaysFilterSender(_ sender: String) {
+        alwaysFilterSenders.removeAll { $0.caseInsensitiveCompare(sender) == .orderedSame }
+        persistState()
+    }
+
+    public func removeSenderNote(_ id: UUID) {
+        senderNotes.removeAll { $0.id == id }
+    }
+
+    public func behaviorMode(for senderEmail: String) -> SenderBehaviorMode {
+        let clean = senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if PromptBuilder.matchingSenderNote(for: clean, in: senderNotes) != nil {
+            return .smartNote
+        }
+        if !clean.isEmpty,
+           alwaysAllow.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            return .alwaysKeep
+        }
+        if !clean.isEmpty,
+           alwaysFilterSenders.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            return .alwaysFilter
+        }
+        if !clean.isEmpty,
+           let latest = trainedExamples.first(where: { $0.sender.caseInsensitiveCompare(clean) == .orderedSame }),
+           latest.verdict == .filter {
+            return .alwaysFilter
+        }
+        return .smartNote
+    }
+
+    public func senderNote(for senderEmail: String) -> SenderNote? {
+        PromptBuilder.matchingSenderNote(for: senderEmail, in: senderNotes)
+    }
+
+    public func applyAndTrainFlagged() async {
+        await processPendingMoves(manual: true)
+    }
+
+    public func processPendingMoves(manual: Bool) async {
+        guard !isScanning, !isMovingQueued else { return }
+
+        let run = RunLog(manual ? "move manual" : "move retry", store: store)
+        var outcome = "stopped early"
+        defer { run.finish(outcome) }
+
+        guard mailBridge.isMailRunning() else {
+            if manual {
+                statusLine = "Waiting for Mail.app"
+                setAlert(AppAlert.friendly(accountTag: nil, rawError: "Mail.app is not running"))
+            }
+            outcome = "Mail.app not running"
+            return
+        }
+
+        let pending = manual ? pendingFlaggedDecisions() : autoRetryCandidates()
+        guard !pending.isEmpty else {
+            if manual { statusLine = "No flagged items waiting to move" }
+            outcome = "nothing pending"
+            return
+        }
+
+        if manual {
+            backoffUntilByAccount.removeAll()
+        }
+
+        isMovingQueued = true
+        if manual {
+            statusLine = "Moving \(pending.count) queued message(s)…"
+        }
+        defer { isMovingQueued = false }
+
+        struct GroupKey: Hashable {
+            let accountName: String
+            let destinationFolder: String
+        }
+        var grouped: [GroupKey: [FilterDecision]] = [:]
+        for item in pending {
+            if !manual, let until = backoffUntilByAccount[item.accountName], Date() < until {
+                continue
+            }
+            grouped[GroupKey(accountName: item.accountName, destinationFolder: item.destinationFolder), default: []].append(item)
+        }
+        guard !grouped.isEmpty else {
+            outcome = "backed off"
+            return
+        }
+
+        let orderedGroups = grouped.sorted { lhs, rhs in
+            lhs.key.accountName < rhs.key.accountName
+        }
+
+        var totalMoved = 0
+        var hadError = false
+        for (group, items) in orderedGroups {
+            let groupTag = items.first?.accountTag ?? group.accountName
+            var remaining = items.map(\.messageID)
+            var groupMoved = 0
+
+            while !remaining.isEmpty {
+                statusLine = "Moving \(groupTag): \(totalMoved)/\(pending.count)…"
+                do {
+                    let expectedMax = min(remaining.count, 25)
+                    let moved = try await mailBridge.moveMessagesBatch(
+                        messageIDs: remaining,
+                        accountName: group.accountName,
+                        fromMailbox: "INBOX",
+                        toMailbox: group.destinationFolder,
+                        maxMoves: 25,
+                        scanWindow: manual ? 80 : 60,
+                        timeoutSeconds: 20
+                    )
+                    let movedSet = Set(moved)
+                    for idx in decisions.indices where movedSet.contains(decisions[idx].messageID) && decisions[idx].status == .wouldMove {
+                        decisions[idx].status = .moved
+                        decisions[idx].autoMoveAttempts = nil
+                        decisions[idx].autoMoveFirstTry = nil
+                    }
+                    remaining.removeAll { movedSet.contains($0) }
+                    groupMoved += moved.count
+                    totalMoved += moved.count
+                    clearAlert(idPrefix: "timeout-\(groupTag)")
+                    clearAlert(idPrefix: "error-\(groupTag)")
+                    schedulePersistState()
+                    if !moved.isEmpty {
+                        store.appendLog("BATCH [\(groupTag)] moved=\(moved.count) total=\(groupMoved)/\(items.count) -> \(group.destinationFolder)")
+                    }
+                    if moved.count < expectedMax {
+                        // We scanned the window once; any remaining IDs are no longer in recent Inbox (already moved).
+                        if !remaining.isEmpty {
+                            markNotFoundInInbox(ids: remaining, accountName: group.accountName)
+                        }
+                        break
+                    }
+                    if !remaining.isEmpty {
+                        try? await Task.sleep(for: .milliseconds(300))
+                    }
+                } catch {
+                    hadError = true
+                    backoffUntilByAccount[group.accountName] = Date().addingTimeInterval(300)
+                    incrementRetryAttempts(ids: remaining, accountName: group.accountName, manual: manual)
+                    setAlert(AppAlert.friendly(accountTag: groupTag, rawError: error.localizedDescription))
+                    statusLine = "Move queued (\(totalMoved)/\(pending.count) moved): \(error.localizedDescription)"
+                    store.appendLog("ERROR batch move [\(groupTag)]: \(error.localizedDescription)")
+                    break
+                }
+            }
+        }
+
+        persistState()
+        if !hadError && totalMoved > 0 {
+            clearAlert()
+            if totalMoved == pending.count {
+                statusLine = "Moved \(totalMoved) of \(pending.count)"
+            } else {
+                statusLine = "Moved \(totalMoved) of \(pending.count) (\(pending.count - totalMoved) not in recent Inbox)"
+            }
+        }
+        outcome = "moved \(totalMoved)/\(pending.count)\(hadError ? " (with error)" : "")"
+    }
+
+    public func processPendingRestores() async {
+        guard !isScanning, !isMovingQueued else { return }
+        guard mailBridge.isMailRunning() else { return }
+        let restores = pendingRestoreCandidates()
+        guard !restores.isEmpty else { return }
+
+        let run = RunLog("restore retry", store: store)
+        var outcome = "none restored"
+        defer { run.finish(outcome) }
+
+        var restoredCount = 0
+        for item in restores {
+            if let until = backoffUntilByAccount[item.accountName], Date() < until {
+                continue
+            }
+            do {
+                try await mailBridge.moveMessage(
+                    messageID: item.messageID,
+                    accountName: item.accountName,
+                    fromMailbox: item.destinationFolder,
+                    toMailbox: "INBOX",
+                    scanWindow: 250,
+                    timeoutSeconds: 30
+                )
+                if let idx = decisions.firstIndex(where: { $0.id == item.id }) {
+                    decisions[idx].reason = "Restored to Inbox"
+                    decisions[idx].restoreAttempts = nil
+                    decisions[idx].restoreFirstTry = nil
+                }
+                restoredCount += 1
+                clearAlert(idPrefix: "timeout-\(item.accountTag)")
+                clearAlert(idPrefix: "error-\(item.accountTag)")
+                store.appendLog("RESTORE [\(item.accountTag)] \(item.logRef) -> INBOX")
+            } catch {
+                if let idx = decisions.firstIndex(where: { $0.id == item.id }) {
+                    let next = (decisions[idx].restoreAttempts ?? 1) + 1
+                    decisions[idx].restoreAttempts = next
+                    let expired = next >= 5 || (decisions[idx].restoreFirstTry.map { Date().timeIntervalSince($0) >= 6 * 3600 } ?? false)
+                    if expired {
+                        decisions[idx].reason = "Kept & allowed (restore manually from \(item.destinationFolder))"
+                    }
+                }
+                setAlert(AppAlert.friendly(accountTag: item.accountTag, rawError: error.localizedDescription))
+                store.appendLog("ERROR restore retry [\(item.accountTag)] \(item.logRef): \(error.localizedDescription)")
+            }
+        }
+        if restoredCount > 0 {
+            clearAlert()
+            statusLine = "Restored \(restoredCount) message(s) to Inbox"
+        }
+        persistState()
+        outcome = "restored \(restoredCount)/\(restores.count)"
+    }
+
+    public func openInMail(_ decision: FilterDecision) async {
+        let box = decision.status == .moved ? decision.destinationFolder : "INBOX"
+        do {
+            try await mailBridge.openMessage(
+                messageID: decision.messageID,
+                accountName: decision.accountName,
+                mailboxName: box
+            )
+        } catch {
+            statusLine = "Could not open in Mail: \(error.localizedDescription)"
+        }
+    }
+
+    public func addRule(title: String, details: String) {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        let d = details.trimmingCharacters(in: .whitespacesAndNewlines)
+        rules.append(FilterRule(title: t, details: d.isEmpty ? t : d, enabled: true))
+    }
+
+    public func removeRule(_ id: UUID) {
+        rules.removeAll { $0.id == id }
+    }
+
+    public func addAllowEntry(_ entry: String) {
+        let cleaned = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        guard !alwaysAllow.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) else { return }
+        alwaysAllow.append(cleaned)
+    }
+
+    public func removeAllowEntry(_ entry: String) {
+        alwaysAllow.removeAll { $0 == entry }
+    }
+
+    public func addNuancedDomain(_ entry: String) {
+        let cleaned = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleaned.isEmpty else { return }
+        guard !nuancedDomains.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) else { return }
+        nuancedDomains.append(cleaned)
+    }
+
+    public func removeNuancedDomain(_ entry: String) {
+        nuancedDomains.removeAll { $0 == entry }
+    }
+
+    public func removeTrainedExample(_ id: UUID) {
+        trainedExamples.removeAll { $0.id == id }
+    }
+
+    private func markRemainingForAutoRetry(ids: [String], accountName: String) {
+        let set = Set(ids)
+        let now = Date()
+        for idx in decisions.indices where set.contains(decisions[idx].messageID) && decisions[idx].accountName == accountName && decisions[idx].status == .wouldMove {
+            decisions[idx].autoMoveAttempts = decisions[idx].autoMoveAttempts ?? 1
+            decisions[idx].autoMoveFirstTry = decisions[idx].autoMoveFirstTry ?? now
+        }
+    }
+
+    private func incrementRetryAttempts(ids: [String], accountName: String, manual: Bool) {
+        let set = Set(ids)
+        let now = Date()
+        for idx in decisions.indices where set.contains(decisions[idx].messageID) && decisions[idx].accountName == accountName && decisions[idx].status == .wouldMove {
+            if manual && decisions[idx].autoMoveAttempts == nil {
+                decisions[idx].autoMoveAttempts = 1
+                decisions[idx].autoMoveFirstTry = now
+            } else {
+                let next = (decisions[idx].autoMoveAttempts ?? 0) + 1
+                decisions[idx].autoMoveAttempts = next
+                decisions[idx].autoMoveFirstTry = decisions[idx].autoMoveFirstTry ?? now
+                let expired = next >= 5 || (decisions[idx].autoMoveFirstTry.map { now.timeIntervalSince($0) >= 6 * 3600 } ?? false)
+                if expired {
+                    decisions[idx].reason = "Not moved — still in Inbox"
+                }
+            }
+        }
+    }
+
+    private func markNotFoundInInbox(ids: [String], accountName: String) {
+        let set = Set(ids)
+        for idx in decisions.indices where set.contains(decisions[idx].messageID) && decisions[idx].accountName == accountName && decisions[idx].status == .wouldMove {
+            decisions[idx].notFoundInInbox = true
+            decisions[idx].autoMoveAttempts = 5
+            decisions[idx].reason = "No longer in recent Inbox (moved outside MailFilter or older)"
+        }
+    }
+
+    private func snippetIfNeeded(
+        for msg: IncomingMessage,
+        account: AccountConfig,
+        settings: FilterSettings
+    ) async -> String? {
+        let nuanced = PromptBuilder.isNuancedSender(msg.senderEmail, settings: settings)
+        guard settings.includeMessageBody || nuanced else { return "" }
+        for attempt in 0..<2 {
+            if case .text(let s) = await mailBridge.fetchMessageSnippetResult(messageID: msg.messageID, accountName: account.id) {
+                bodyAttempts[msg.messageID] = nil
+                return s
+            }
+            if attempt == 0 {
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        guard nuanced else { return "" }
+        bodyAttempts[msg.messageID, default: 0] += 1
+        return nil
+    }
+
+    private func classifyOnly(
+        message: IncomingMessage,
+        account: AccountConfig,
+        settings: FilterSettings
+    ) async -> FilterDecision? {
+        let usedNuanced = PromptBuilder.isNuancedSender(message.senderEmail, settings: settings)
+        do {
+            let result = try await classifier.classify(message: message, settings: settings)
+            let status: DecisionStatus = result.shouldFilter ? .wouldMove : .kept
+            let decision = FilterDecision(
+                messageID: message.messageID,
+                accountName: account.id,
+                accountTag: account.shortTag,
+                senderName: message.senderName,
+                senderEmail: message.senderEmail,
+                subject: message.subject,
+                receivedAt: message.receivedAt,
+                status: status,
+                matchedRule: result.matchedRule,
+                reason: result.reason,
+                confidence: result.confidence,
+                destinationFolder: account.destinationFolder,
+                engineUsed: result.engineUsed,
+                latencyMs: result.latencyMs,
+                decisionNote: result.traceNote.isEmpty ? nil : result.traceNote,
+                usedNuancedContext: usedNuanced
+            )
+            if result.shouldFilter {
+                store.appendLog("FLAG  [\(account.shortTag)] \(decision.logRef) rule=\(result.matchedRule ?? "-") conf=\(result.confidence) engine=\(result.engineUsed) ms=\(result.latencyMs)")
+            } else {
+                store.appendLog("KEPT  [\(account.shortTag)] \(decision.logRef) conf=\(result.confidence) engine=\(result.engineUsed) ms=\(result.latencyMs)")
+            }
+            return decision
+        } catch AIClassifierError.retryLater(let why) {
+            store.appendLog("AI    retry later [\(account.shortTag)]: \(why)")
+            return nil
+        } catch {
+            let fallback = FilterDecision(
+                messageID: message.messageID,
+                accountName: account.id,
+                accountTag: account.shortTag,
+                senderName: message.senderName,
+                senderEmail: message.senderEmail,
+                subject: message.subject,
+                receivedAt: message.receivedAt,
+                status: .kept,
+                matchedRule: nil,
+                reason: error.localizedDescription,
+                confidence: 50,
+                destinationFolder: account.destinationFolder,
+                engineUsed: "Apple Intelligence",
+                usedNuancedContext: usedNuanced
+            )
+            store.appendLog("ERROR classify [\(account.shortTag)] \(fallback.logRef): \(error.localizedDescription)")
+            return fallback
+        }
+    }
+
+    private func startMailKitListener() {
+        if let observer = mailKitObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+        // Zero-payload ping: ignore notification.object so external processes cannot forge or hijack events.
+        mailKitObserver = DistributedNotificationCenter.default().addObserver(
+            forName: MailKitIncomingEvent.notificationName,
+            object: nil,
+            queue: nil
+        ) { _ in
+            Task { @MainActor [weak self] in
+                await self?.drainMailKitDropBox()
+            }
+        }
+    }
+
+    public func drainMailKitDropBox(from directory: URL? = nil) async {
+        let events = MailKitDropBox.drainEvents(from: directory ?? dropBoxDirectory)
+        for event in events {
+            await handleMailKitEvent(event)
+        }
+    }
+
+    public func handleMailKitEvent(_ event: MailKitIncomingEvent) async {
+        lastMailKitTriggerDate = Date()
+        mailKitTriggerCount += 1
+        guard !paused else { return }
+
+        let run = RunLog("mailkit", store: store)
+        var outcome = "ignored"
+        defer { run.finish(outcome) }
+
+        guard !event.messageID.isEmpty else {
+            outcome = "missing messageID"
+            return
+        }
+
+        let maxAgeSeconds = Double(max(1, maxAgeHours)) * 3600
+        guard Date().timeIntervalSince(event.receivedAt) <= maxAgeSeconds else {
+            outcome = "older than lookback"
+            return
+        }
+
+        let settingsSnapshot = currentSettings()
+        guard let account = Self.matchAccount(for: event.recipientEmails, in: settingsSnapshot.accounts) else {
+            outcome = "no matching enabled account"
+            return
+        }
+
+        guard claim(event.messageID) else {
+            outcome = "already seen or in flight"
+            return
+        }
+        defer { release(event.messageID) }
+
+        let parsedSender = SenderParser.parse(event.senderRaw)
+        var msg = IncomingMessage(
+            messageID: event.messageID,
+            accountName: account.id,
+            senderRaw: event.senderRaw,
+            senderName: parsedSender.name,
+            senderEmail: parsedSender.email,
+            subject: event.subject.isEmpty ? "(No Subject)" : event.subject,
+            snippet: "",
+            receivedAt: event.receivedAt,
+            wasRepliedTo: false
+        )
+
+        guard let snippet = await snippetIfNeeded(for: msg, account: account, settings: settingsSnapshot) else {
+            outcome = "waiting for snippet"
+            return
+        }
+        msg.snippet = snippet
+
+        guard var decision = await classifyOnly(message: msg, account: account, settings: settingsSnapshot) else {
+            outcome = "deferred by AI"
+            return
+        }
+        upsertDecision(decision)
+        markSeen(msg.messageID)
+        schedulePersistState()
+
+        if decision.status == .wouldMove && !settingsSnapshot.dryRun {
+            // Brief settle pause so Mail indexes the just-received message before moving.
+            try? await Task.sleep(for: .seconds(2))
+            isMovingQueued = true
+            defer { isMovingQueued = false }
+            do {
+                try await mailBridge.moveMessage(
+                    messageID: msg.messageID,
+                    accountName: account.id,
+                    fromMailbox: "INBOX",
+                    toMailbox: account.destinationFolder,
+                    scanWindow: 30,
+                    timeoutSeconds: 25
+                )
+                decision.status = .moved
+                if let idx = decisions.firstIndex(where: { $0.id == decision.id }) {
+                    decisions[idx].status = .moved
+                    decisions[idx].autoMoveAttempts = nil
+                    decisions[idx].autoMoveFirstTry = nil
+                }
+                persistState()
+                clearAlert()
+                statusLine = "MailKit moved 1 (\(account.shortTag))"
+                store.appendLog("MAILKIT [\(account.shortTag)] \(decision.logRef) moved -> \(account.destinationFolder)")
+                outcome = "moved"
+            } catch {
+                if let idx = decisions.firstIndex(where: { $0.id == decision.id }) {
+                    decisions[idx].autoMoveAttempts = 1
+                    decisions[idx].autoMoveFirstTry = Date()
+                }
+                persistState()
+                setAlert(AppAlert.friendly(accountTag: account.shortTag, rawError: error.localizedDescription))
+                statusLine = "Queued 1 move (\(account.shortTag))"
+                store.appendLog("MAILKIT [\(account.shortTag)] \(decision.logRef) move deferred: \(error.localizedDescription)")
+                outcome = "move queued"
+            }
+        } else {
+            persistState()
+            store.appendLog("MAILKIT [\(account.shortTag)] \(decision.logRef) \(decision.status.rawValue)")
+            outcome = decision.status.rawValue
+        }
+    }
+
+    private func claim(_ messageID: String) -> Bool {
+        guard !seenMessageIDs.contains(messageID), !inFlightMessageIDs.contains(messageID) else {
+            return false
+        }
+        inFlightMessageIDs.insert(messageID)
+        return true
+    }
+
+    private func release(_ messageID: String) {
+        inFlightMessageIDs.remove(messageID)
+    }
+
+    private func upsertDecision(_ decision: FilterDecision) {
+        if let idx = decisions.firstIndex(where: { $0.messageID == decision.messageID && $0.accountName == decision.accountName }) {
+            guard !decisions[idx].isUserOverridden else { return }
+            decisions[idx] = decision
+        } else {
+            decisions.insert(decision, at: 0)
+            if decisions.count > 2000 {
+                decisions = Array(decisions.prefix(2000))
+            }
+        }
+    }
+
+    private static func matchAccount(for recipientEmails: [String], in accounts: [AccountConfig]) -> AccountConfig? {
+        let enabled = accounts.filter(\.enabled)
+        let recips = recipientEmails.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        for r in recips where !r.isEmpty {
+            if let exact = enabled.first(where: { $0.emailHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == r }) {
+                return exact
+            }
+        }
+        for r in recips where !r.isEmpty {
+            if let domain = r.split(separator: "@").last.map(String.init), !domain.isEmpty {
+                if let match = enabled.first(where: {
+                    let hintDomain = $0.emailHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().split(separator: "@").last.map(String.init) ?? ""
+                    return !hintDomain.isEmpty && hintDomain == domain
+                }) {
+                    return match
+                }
+            }
+        }
+        return enabled.count == 1 ? enabled.first : nil
+    }
+
+    private func mergeDiscoveredAccounts(_ discovered: [AccountConfig]) {
+        var merged: [AccountConfig] = []
+        for d in discovered {
+            if var existing = accounts.first(where: { $0.id == d.id }) {
+                existing.emailHint = d.emailHint.isEmpty ? existing.emailHint : d.emailHint
+                var folders = d.availableFolders
+                if !folders.contains(where: { $0.caseInsensitiveCompare(existing.destinationFolder) == .orderedSame }) {
+                    folders.insert(existing.destinationFolder, at: 0)
+                }
+                existing.availableFolders = folders
+                merged.append(existing)
+            } else {
+                merged.append(d)
+            }
+        }
+        accounts = merged
+    }
+
+    private func markSeen(_ messageID: String) {
+        if seenMessageIDs.insert(messageID).inserted {
+            seenOrder.append(messageID)
+            if seenOrder.count > 5000 {
+                let drop = seenOrder.removeFirst()
+                seenMessageIDs.remove(drop)
+            }
+        }
+    }
+
+    private func currentSettings() -> FilterSettings {
+        FilterSettings(
+            dryRun: dryRun,
+            paused: paused,
+            pollIntervalSeconds: pollIntervalSeconds,
+            protectRepliedThreads: protectRepliedThreads,
+            ollamaFallbackEnabled: ollamaFallbackEnabled,
+            ollamaModel: ollamaModel,
+            maxMessagesPerAccount: maxMessagesPerAccount,
+            maxAgeHours: maxAgeHours,
+            includeMessageBody: includeMessageBody,
+            accounts: accounts,
+            rules: rules,
+            alwaysAllow: alwaysAllow,
+            alwaysFilterSenders: alwaysFilterSenders,
+            nuancedDomains: nuancedDomains,
+            trainedExamples: trainedExamples,
+            senderNotes: senderNotes,
+            knownSenders: cachedKnownSenders
+        )
+    }
+
+    private func persistSettingsIfReady() {
+        guard isBootstrapped else { return }
+        persistState()
+    }
+
+    private func schedulePersistState() {
+        guard isBootstrapped else { return }
+        persistTask?.cancel()
+        persistTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            self?.persistState()
+        }
+    }
+
+    private func persistState() {
+        persistTask?.cancel()
+        let state = PersistedState(
+            settings: currentSettings(),
+            decisions: decisions,
+            seenMessageIDs: seenOrder,
+            lastScanDate: lastScanDate
+        )
+        store.saveAsync(state)
+    }
+
+    /// Strict auto-retry candidates (Claude B1): only failed live Auto-Move rows, capped at 5 attempts / 6h.
+    public func autoRetryCandidates(now: Date = Date()) -> [FilterDecision] {
+        decisions.filter { d in
+            guard d.status == .wouldMove,
+                  !d.isUserOverridden,
+                  d.notFoundInInbox != true,
+                  let attempts = d.autoMoveAttempts, attempts > 0, attempts < 5,
+                  let first = d.autoMoveFirstTry, now.timeIntervalSince(first) < 6 * 3600 else {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Failed Inbox restores waiting for automatic retry (Claude H1).
+    public func pendingRestoreCandidates(now: Date = Date()) -> [FilterDecision] {
+        decisions.filter { d in
+            guard d.status == .undone,
+                  let attempts = d.restoreAttempts, attempts > 0, attempts < 5,
+                  let first = d.restoreFirstTry, now.timeIntervalSince(first) < 6 * 3600 else {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Rows shown to the human for Move Flagged / Move Now. Never includes AI-kept rows.
+    public func pendingFlaggedDecisions() -> [FilterDecision] {
+        decisions.filter { ($0.status == .wouldMove || $0.status == .error) && !$0.isUserOverridden && $0.notFoundInInbox != true }
+    }
+
+    private func recomputeCounts() {
+        let cal = Calendar.current
+        let now = Date()
+        let todayAll = decisions.filter { cal.isDateInToday($0.processedAt) }
+        todayTotalCount = todayAll.count
+        todayFilteredDecisions = todayAll.filter { $0.status.isFilteredOrWouldMove }
+
+        var countsByTag: [String: Int] = [:]
+        var tagOrder: [String] = []
+        for acct in accounts {
+            if !tagOrder.contains(acct.shortTag) {
+                tagOrder.append(acct.shortTag)
+                countsByTag[acct.shortTag] = 0
+            }
+        }
+        for d in todayFilteredDecisions {
+            if countsByTag[d.accountTag] == nil {
+                tagOrder.append(d.accountTag)
+            }
+            countsByTag[d.accountTag, default: 0] += 1
+        }
+        todayFilteredByAccount = tagOrder.map { AccountStat(id: $0, tag: $0, count: countsByTag[$0] ?? 0) }
+
+        let todayStart = cal.startOfDay(for: now)
+        let symbols = cal.veryShortWeekdaySymbols
+        var stats: [DailyFilterStat] = []
+        for offset in -6...0 {
+            guard let dayDate = cal.date(byAdding: .day, value: offset, to: todayStart) else { continue }
+            let dayCount = decisions.filter {
+                $0.status.isFilteredOrWouldMove && cal.isDate($0.processedAt, inSameDayAs: dayDate)
+            }.count
+            let weekdayIdx = max(0, min(symbols.count - 1, cal.component(.weekday, from: dayDate) - 1))
+            let label = offset == 0 ? "Today" : symbols[weekdayIdx]
+            stats.append(DailyFilterStat(id: "\(offset)", label: label, count: dayCount, isToday: offset == 0))
+        }
+        weekDailyStats = stats
+        weekFilteredTotal = stats.reduce(0) { $0 + $1.count }
+
+        wouldMoveCount = decisions.filter { $0.status.isFilteredOrWouldMove }.count
+        let pending = pendingFlaggedDecisions()
+        pendingFlaggedCount = pending.count
+        let folders = Set(pending.map(\.destinationFolder)).sorted()
+        if folders.isEmpty {
+            let acctFolders = Set(accounts.filter(\.enabled).map(\.destinationFolder)).sorted()
+            pendingTargetFoldersSummary = acctFolders.isEmpty ? "Junk" : acctFolders.joined(separator: " / ")
+        } else {
+            pendingTargetFoldersSummary = folders.joined(separator: " / ")
+        }
+
+        // AI Insights metrics (Last 7 days)
+        guard let sevenDaysAgo = cal.date(byAdding: .day, value: -6, to: todayStart) else { return }
+        let weekDecisions = decisions.filter { $0.processedAt >= sevenDaysAgo }
+        var rulesCount = 0
+        var aiCount = 0
+        var noteCount = 0
+        var latencySum = 0
+        var latencyItems = 0
+        var aiOverrides = 0
+        var aiEvaluated = 0
+
+        for d in weekDecisions {
+            let eng = (d.engineUsed ?? "").lowercased()
+            if d.usedNuancedContext == true || eng.contains("note") {
+                noteCount += 1
+                aiEvaluated += 1
+                if d.isUserOverridden { aiOverrides += 1 }
+            } else if eng.contains("apple") || eng.contains("ollama") || (eng.isEmpty && (d.confidence < 100 || d.isUserOverridden)) {
+                aiCount += 1
+                aiEvaluated += 1
+                if d.isUserOverridden { aiOverrides += 1 }
+            } else {
+                rulesCount += 1
+            }
+            if let ms = d.latencyMs, ms > 0 {
+                latencySum += ms
+                latencyItems += 1
+            }
+        }
+
+        ruleDecisionCount = rulesCount
+        aiDecisionCount = aiCount
+        aiNoteDecisionCount = noteCount
+        aiTotalEvaluated = aiEvaluated
+        aiOverrideCount = aiOverrides
+        aiAgreementPercent = aiEvaluated > 0
+            ? max(0, min(100, Int((Double(aiEvaluated - aiOverrides) / Double(aiEvaluated) * 100.0).rounded())))
+            : 100
+        avgAILatencyMs = latencyItems > 0 ? latencySum / latencyItems : 0
+
+        var trend: [DailyAccuracyStat] = []
+        for offset in -6...0 {
+            guard let dayDate = cal.date(byAdding: .day, value: offset, to: todayStart) else { continue }
+            let dayAI = weekDecisions.filter { d in
+                guard cal.isDate(d.processedAt, inSameDayAs: dayDate) else { return false }
+                let eng = (d.engineUsed ?? "").lowercased()
+                return d.usedNuancedContext == true || eng.contains("apple") || eng.contains("ollama") || eng.contains("note") || (eng.isEmpty && (d.confidence < 100 || d.isUserOverridden))
+            }
+            let total = dayAI.count
+            let overridden = dayAI.filter(\.isUserOverridden).count
+            let pct = total > 0 ? Int((Double(total - overridden) / Double(total) * 100.0).rounded()) : 100
+            let weekdayIdx = max(0, min(symbols.count - 1, cal.component(.weekday, from: dayDate) - 1))
+            let label = offset == 0 ? "Today" : symbols[weekdayIdx]
+            trend.append(DailyAccuracyStat(id: "\(offset)", label: label, percent: pct, totalAI: total))
+        }
+        aiDailyAgreementTrend = trend
+    }
+
+    private func startPollingLoop() {
+        timerTask?.cancel()
+        timerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                let configured = self.pollIntervalSeconds > 0 ? max(15, self.pollIntervalSeconds) : 120
+                let mailKitFresh = self.lastMailKitTriggerDate.map { Date().timeIntervalSince($0) < 30 * 60 } ?? false
+                let sleepDuration = mailKitFresh ? max(configured, 600) : configured
+                try? await Task.sleep(for: .seconds(sleepDuration))
+                guard !Task.isCancelled else { break }
+                if self.lastKnownSendersRefresh.map({ Date().timeIntervalSince($0) >= 6 * 3600 }) ?? true {
+                    await self.refreshKnownSenders(requestContactsPrompt: false)
+                }
+                if self.paused { continue }
+                if self.pollIntervalSeconds == 0 && self.mailKitTriggerCount > 0 && mailKitFresh {
+                    continue
+                }
+                await self.scanNow(manual: false)
+            }
+        }
+    }
+
+    private func scheduleQueuedMoveFlush(delaySeconds: Double) {
+        guard !paused, !dryRun else { return }
+        queuedFlushTask?.cancel()
+        queuedFlushTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard !Task.isCancelled, let self else { return }
+            if !self.paused && !self.dryRun && !self.autoRetryCandidates().isEmpty {
+                await self.processPendingMoves(manual: false)
+            }
+        }
+    }
+
+    private func startQueueRetryLoop() {
+        queueRetryTask?.cancel()
+        queueRetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled, let self else { break }
+                self.updateDockBadge()
+                if self.paused { continue }
+                if !self.dryRun && !self.autoRetryCandidates().isEmpty {
+                    await self.processPendingMoves(manual: false)
+                }
+                if !self.pendingRestoreCandidates().isEmpty {
+                    await self.processPendingRestores()
+                }
+            }
+        }
+    }
+}

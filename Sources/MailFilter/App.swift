@@ -1,0 +1,116 @@
+import AppKit
+import MailFilterCore
+import MailFilterEngine
+import ServiceManagement
+import SwiftUI
+
+extension EnvironmentValues {
+    @Entry var uiFontSize: Double = 15.0
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var appRun: RunLog?
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Engine.shared.flushStateSync()
+        appRun?.finish("quit")
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        appRun = RunLog("app \(v)", store: FilterStore())
+        NSApp.setActivationPolicy(.regular)
+        Task { @MainActor in
+            Engine.shared.start()
+            Updates.shared.start()
+            if !UserDefaults.standard.bool(forKey: "loginItemRegistered") {
+                do {
+                    try SMAppService.mainApp.register()
+                    UserDefaults.standard.set(true, forKey: "loginItemRegistered")
+                } catch {
+                    FilterStore().appendLog("WARN  login item registration: \(error.localizedDescription)")
+                }
+            }
+            Engine.shared.refreshLaunchAtLoginStatus()
+            if Engine.shared.accounts.isEmpty {
+                await Engine.shared.refreshAccountsFromMail()
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            for window in NSApp.windows where window.canBecomeMain {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        NSApp.activate()
+        return true
+    }
+}
+
+@main
+struct MailFilterApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @State private var engine = Engine.shared
+    @AppStorage("uiFontSize") private var textSize: Double = 15.0
+
+    var body: some Scene {
+        Window("MailFilter", id: "main") {
+            MainWindowView(engine: engine, textSize: $textSize)
+                .environment(\.uiFontSize, textSize)
+                .frame(minWidth: 640, minHeight: 520)
+                .onAppear {
+                    Updates.shared.checkIfStale()
+                }
+        }
+        .defaultSize(width: 1060, height: 740)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    Updates.shared.checkManually()
+                }
+            }
+            CommandMenu("Mail") {
+                Button("Scan Now") {
+                    Task { await engine.scanNow(manual: true) }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(engine.isScanning)
+
+                Button("Rescan Recent Inbox") {
+                    Task { await engine.rescanRecent() }
+                }
+                .disabled(engine.isScanning)
+
+                Divider()
+
+                Button(engine.paused ? "Resume Auto-Check" : "Pause Auto-Check") {
+                    engine.togglePaused()
+                }
+            }
+            CommandMenu("View") {
+                Button("Larger Text") {
+                    textSize = min(22.0, textSize + 1.0)
+                }
+                .keyboardShortcut("+", modifiers: .command)
+
+                Button("Smaller Text") {
+                    textSize = max(13.0, textSize - 1.0)
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button("Default Text Size") {
+                    textSize = 15.0
+                }
+                .keyboardShortcut("0", modifiers: .command)
+            }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+dist/
+reports/
+TODO.md
+inbox/
+.env.local
+.DS_Store
+*.xcuserstate
