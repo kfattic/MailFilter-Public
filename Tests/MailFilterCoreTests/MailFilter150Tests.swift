@@ -437,4 +437,23 @@ struct MailFilter150Tests {
 
         #expect(notifiedIDs == ["k-1"])
     }
+
+    @Test("FilterSettings excludedContactEmails decodes cleanly and KnownSenders excludes them")
+    func contactExclusionsAndAuditorPreScreen() async throws {
+        let json = Data(#"{"dryRun":false,"excludedContactEmails":["promo@brand.example"]}"#.utf8)
+        let decoded = try JSONDecoder().decode(FilterSettings.self, from: json)
+        #expect(decoded.excludedContactEmails == ["promo@brand.example"])
+
+        let ks = KnownSenders()
+        await ks.rebuild(sentRecipients: ["friend@example.com", "promo@brand.example"], excludedEmails: ["promo@brand.example"])
+        #expect(await ks.contains("friend@example.com"))
+        #expect(!(await ks.contains("promo@brand.example")))
+
+        let org = ContactEntry(email: "deals@store.example", displayName: "Store", organization: "Store", isOrganizationCard: true)
+        let noreply = ContactEntry(email: "noreply@service.example", displayName: "Service", organization: "", isOrganizationCard: false)
+        let human = ContactEntry(email: "jane.doe@example.edu", displayName: "Jane Doe", organization: "", isOrganizationCard: false)
+        #expect(ContactAuditor.preScreen(org)?.isSuspect == true)
+        #expect(ContactAuditor.preScreen(noreply)?.isSuspect == true)
+        #expect(ContactAuditor.preScreen(human) == nil)
+    }
 }

@@ -218,7 +218,7 @@ public struct AIClassifier: Classifying, Sendable {
             }
         }
         let isNuanced = PromptBuilder.isNuancedSender(message.senderEmail, settings: settings)
-        if isNuanced && message.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if isNuanced && activeNote == nil && message.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return ClassificationResult(
                 shouldFilter: false,
                 matchedRule: nil,

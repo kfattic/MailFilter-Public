@@ -27,7 +27,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     func notifyKept(decision: FilterDecision) {
         guard UserDefaults.standard.bool(forKey: "notifyOnKeptEmails") else { return }
         guard decision.status == .kept else { return }
-        guard Date().timeIntervalSince(decision.receivedAt) < 15 * 60 else { return }
+        guard Date().timeIntervalSince(decision.receivedAt) < 120 else { return }
         guard !decision.messageID.isEmpty, notifiedIDs.insert(decision.messageID).inserted else { return }
         if notifiedIDs.count > 200 {
             notifiedIDs.removeAll(keepingCapacity: true)

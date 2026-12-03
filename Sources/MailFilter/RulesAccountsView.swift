@@ -9,6 +9,9 @@ struct RulesAccountsView: View {
     @State private var newRuleTitle = ""
     @State private var newRuleDetails = ""
     @State private var newAllowText = ""
+    @State private var allowSearch = ""
+    @State private var allowFilter: AllowListFilter = .all
+    @State private var showingContactAudit = false
     @State private var newNuancedDomainText = ""
     @AppStorage("restartMailAfterUpdate") private var restartMailAfterUpdate: Bool = true
     @AppStorage("notifyOnKeptEmails") private var notifyOnKeptEmails: Bool = false
@@ -163,11 +166,20 @@ struct RulesAccountsView: View {
                         .font(.system(size: fontSize, weight: .medium))
 
                         if engine.knownSendersCount > 0 {
-                            Text("Protecting \(engine.knownSendersCount) addresses from Contacts")
+                            HStack(spacing: 10) {
+                                let excludedSuffix = engine.excludedContactEmails.isEmpty ? "" : " · \(engine.excludedContactEmails.count) excluded"
+                                Text("Protecting \(engine.knownSendersCount) addresses from Contacts\(excludedSuffix)")
+                                    .font(.system(size: fontSize - 2.5))
+                                    .foregroundStyle(Color.green)
+                                Button("Audit with AI…") {
+                                    showingContactAudit = true
+                                }
                                 .font(.system(size: fontSize - 2.5))
-                                .foregroundStyle(Color.green)
-                                .padding(.leading, 22)
-                                .padding(.top, -8)
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            .padding(.leading, 22)
+                            .padding(.top, -6)
                         }
 
                         Toggle(
@@ -296,30 +308,16 @@ struct RulesAccountsView: View {
                             }
                         }
 
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Always Allow (senders or @domains):")
-                                .font(.system(size: fontSize, weight: .medium))
-
-                            FlowChipRow(items: engine.alwaysAllow, fontSize: fontSize) { item in
-                                engine.removeAllowEntry(item)
-                            }
-
-                            HStack(spacing: 10) {
-                                TextField("e.g. @company.com or colleague@example.com", text: $newAllowText)
-                                    .font(.system(size: fontSize))
-                                    .textFieldStyle(.roundedBorder)
-                                    .onSubmit {
-                                        engine.addAllowEntry(newAllowText)
-                                        newAllowText = ""
-                                    }
-                                Button("Add") {
-                                    engine.addAllowEntry(newAllowText)
-                                    newAllowText = ""
-                                }
-                                .font(.system(size: fontSize - 1))
-                                .disabled(newAllowText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            }
-                        }
+                        AllowListVerticalView(
+                            items: engine.alwaysAllow,
+                            searchText: $allowSearch,
+                            filter: $allowFilter,
+                            newEntryText: $newAllowText,
+                            placeholder: "e.g. @company.com or colleague@example.com",
+                            fontSize: fontSize,
+                            onAdd: { val in engine.addAllowEntry(val) },
+                            onRemove: { item in engine.removeAllowEntry(item) }
+                        )
                     }
                     .padding(14)
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
@@ -330,6 +328,9 @@ struct RulesAccountsView: View {
         }
         .onAppear {
             engine.refreshLaunchAtLoginStatus()
+        }
+        .sheet(isPresented: $showingContactAudit) {
+            ContactAuditSheet(engine: engine, fontSize: fontSize)
         }
         .sheet(isPresented: $showingAddRule) {
             AddRuleSheet(
@@ -518,5 +519,324 @@ private struct AddRuleSheet: View {
         }
         .padding(24)
         .frame(width: 460)
+    }
+}
+
+private enum AllowListFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case senders = "Senders"
+    case domains = "Domains"
+    var id: String { rawValue }
+}
+
+private struct AllowListVerticalView: View {
+    let items: [String]
+    @Binding var searchText: String
+    @Binding var filter: AllowListFilter
+    @Binding var newEntryText: String
+    let placeholder: String
+    let fontSize: Double
+    let onAdd: (String) -> Void
+    let onRemove: (String) -> Void
+
+    private var filteredItems: [String] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return items.filter { entry in
+            let isDomain = entry.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("@")
+            switch filter {
+            case .all: break
+            case .senders: if isDomain { return false }
+            case .domains: if !isDomain { return false }
+            }
+            return q.isEmpty || entry.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Always Allow (senders or @domains):")
+                    .font(.system(size: fontSize, weight: .medium))
+                Spacer()
+                Text("\(filteredItems.count) of \(items.count)")
+                    .font(.system(size: fontSize - 2.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+
+            HStack(spacing: 10) {
+                TextField("Search senders or domains…", text: $searchText)
+                    .font(.system(size: fontSize - 0.5))
+                    .textFieldStyle(.roundedBorder)
+
+                Picker("Filter", selection: $filter) {
+                    ForEach(AllowListFilter.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 210)
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if filteredItems.isEmpty {
+                        Text(items.isEmpty ? "No entries yet" : "No matching entries")
+                            .font(.system(size: fontSize - 1))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 24)
+                    } else {
+                        ForEach(filteredItems, id: \.self) { entry in
+                            let isDomain = entry.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("@")
+                            HStack(spacing: 10) {
+                                Image(systemName: isDomain ? "at" : "person.fill")
+                                    .font(.system(size: fontSize - 3, weight: .semibold))
+                                    .foregroundStyle(isDomain ? Color.accentColor : .secondary)
+                                    .frame(width: 22, height: 22)
+                                    .background(
+                                        isDomain ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 6)
+                                    )
+
+                                Text(entry)
+                                    .font(.system(size: fontSize - 0.5, weight: .medium))
+                                    .textSelection(.enabled)
+
+                                Text(isDomain ? "Domain" : "Sender")
+                                    .font(.system(size: fontSize - 3, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+
+                                Spacer()
+
+                                Button {
+                                    onRemove(entry)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: fontSize - 3, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 22, height: 22)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove \(entry)")
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+
+                            if entry != filteredItems.last {
+                                Divider().padding(.leading, 42)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(minHeight: 110, maxHeight: 220)
+            .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.1)))
+
+            HStack(spacing: 10) {
+                TextField(placeholder, text: $newEntryText)
+                    .font(.system(size: fontSize))
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        onAdd(newEntryText)
+                        newEntryText = ""
+                    }
+                Button("Add") {
+                    onAdd(newEntryText)
+                    newEntryText = ""
+                }
+                .font(.system(size: fontSize - 1))
+                .disabled(newEntryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+}
+
+private enum ContactAuditTab: String, CaseIterable, Identifiable {
+    case suspect = "Suspect"
+    case excluded = "Excluded"
+    case all = "All"
+    var id: String { rawValue }
+}
+
+private struct ContactAuditSheet: View {
+    let engine: Engine
+    let fontSize: Double
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var results: [ContactAuditResult] = []
+    @State private var selectedExcluded: Set<String> = []
+    @State private var isAuditing = true
+    @State private var progressDone = 0
+    @State private var progressTotal = 0
+    @State private var searchText = ""
+    @State private var tab: ContactAuditTab = .suspect
+
+    private var suspectCount: Int { results.filter(\.isSuspect).count }
+
+    private var filteredResults: [ContactAuditResult] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return results.filter { item in
+            switch tab {
+            case .suspect: if !item.isSuspect { return false }
+            case .excluded: if !selectedExcluded.contains(item.entry.email) { return false }
+            case .all: break
+            }
+            return q.isEmpty
+                || item.entry.email.localizedCaseInsensitiveContains(q)
+                || item.entry.displayName.localizedCaseInsensitiveContains(q)
+                || item.entry.organization.localizedCaseInsensitiveContains(q)
+                || item.reason.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AI Contacts Audit")
+                        .font(.system(size: fontSize + 3, weight: .bold))
+                    Text("Excludes companies or automated addresses from MailFilter auto-protection without modifying Apple Contacts.")
+                        .font(.system(size: fontSize - 2))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            if isAuditing {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(progressTotal > 0
+                         ? "Analyzing contacts with on-device Apple Intelligence… \(progressDone) / \(progressTotal)"
+                         : "Loading Apple Contacts…")
+                        .font(.system(size: fontSize - 1))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 6)
+            }
+
+            HStack(spacing: 10) {
+                TextField("Search name, email, org, or reason…", text: $searchText)
+                    .font(.system(size: fontSize - 0.5))
+                    .textFieldStyle(.roundedBorder)
+
+                Picker("Tab", selection: $tab) {
+                    Text("Suspect (\(suspectCount))").tag(ContactAuditTab.suspect)
+                    Text("Excluded (\(selectedExcluded.count))").tag(ContactAuditTab.excluded)
+                    Text("All (\(results.count))").tag(ContactAuditTab.all)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 280)
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if !isAuditing && filteredResults.isEmpty {
+                        Text("No contacts in this view")
+                            .font(.system(size: fontSize - 1))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 36)
+                    } else {
+                        ForEach(filteredResults) { item in
+                            let isChecked = selectedExcluded.contains(item.entry.email)
+                            HStack(spacing: 10) {
+                                Toggle("", isOn: Binding(
+                                    get: { isChecked },
+                                    set: { val in
+                                        if val { selectedExcluded.insert(item.entry.email) }
+                                        else { selectedExcluded.remove(item.entry.email) }
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.checkbox)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.entry.email)
+                                        .font(.system(size: fontSize - 0.5, weight: .medium))
+                                    HStack(spacing: 6) {
+                                        Text(item.entry.displayName)
+                                            .font(.system(size: fontSize - 2.5))
+                                            .foregroundStyle(.secondary)
+                                        if !item.entry.organization.isEmpty && item.entry.organization != item.entry.displayName {
+                                            Text("· \(item.entry.organization)")
+                                                .font(.system(size: fontSize - 2.5))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+
+                                Spacer()
+
+                                Text(item.reason)
+                                    .font(.system(size: fontSize - 3, weight: .medium))
+                                    .foregroundStyle(item.isSuspect ? Color.orange : Color.secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        (item.isSuspect ? Color.orange : Color.primary).opacity(0.1),
+                                        in: Capsule()
+                                    )
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+
+                            if item.id != filteredResults.last?.id {
+                                Divider().padding(.leading, 34)
+                            }
+                        }
+                    }
+                }
+            }
+            .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.1)))
+
+            HStack(spacing: 10) {
+                Button("Exclude All Suspect") {
+                    for item in results where item.isSuspect {
+                        selectedExcluded.insert(item.entry.email)
+                    }
+                }
+                .disabled(isAuditing || suspectCount == 0)
+
+                Button("Clear Exclusions") {
+                    selectedExcluded.removeAll()
+                }
+                .disabled(isAuditing || selectedExcluded.isEmpty)
+
+                Spacer()
+
+                Button("Cancel") { dismiss() }
+                Button("Save Exclusions") {
+                    let chosen = Array(selectedExcluded)
+                    Task {
+                        await engine.setExcludedContactEmails(chosen)
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isAuditing)
+            }
+        }
+        .padding(20)
+        .frame(width: 660, height: 520)
+        .task {
+            selectedExcluded = Set(engine.excludedContactEmails.map { $0.lowercased() })
+            results = await engine.auditContactsWithAI { done, total in
+                progressDone = done
+                progressTotal = total
+            }
+            isAuditing = false
+        }
     }
 }

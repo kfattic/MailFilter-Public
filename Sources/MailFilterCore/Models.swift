@@ -307,6 +307,7 @@ public struct FilterSettings: Codable, Equatable, Sendable {
     public var nuancedDomains: [String]
     public var trainedExamples: [TrainedExample]
     public var senderNotes: [SenderNote]
+    public var excludedContactEmails: [String]
     /// Memory-only known correspondents (Contacts); shared with MailKit extension as SHA-256 hashes via config.json.
     public var knownSenders: Set<String> = []
     public var knownSenderHashes: Set<String> = []
@@ -328,6 +329,7 @@ public struct FilterSettings: Codable, Equatable, Sendable {
         nuancedDomains: [String] = [],
         trainedExamples: [TrainedExample] = [],
         senderNotes: [SenderNote] = [],
+        excludedContactEmails: [String] = [],
         knownSenders: Set<String> = [],
         knownSenderHashes: Set<String> = []
     ) {
@@ -347,6 +349,7 @@ public struct FilterSettings: Codable, Equatable, Sendable {
         self.nuancedDomains = nuancedDomains
         self.trainedExamples = trainedExamples
         self.senderNotes = senderNotes
+        self.excludedContactEmails = excludedContactEmails
         self.knownSenders = knownSenders
         self.knownSenderHashes = knownSenderHashes
     }
@@ -354,7 +357,7 @@ public struct FilterSettings: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case dryRun, paused, pollIntervalSeconds, protectRepliedThreads
         case ollamaFallbackEnabled, ollamaModel, maxMessagesPerAccount
-        case maxAgeHours, includeMessageBody, accounts, rules, alwaysAllow, alwaysFilterSenders, nuancedDomains, trainedExamples, senderNotes
+        case maxAgeHours, includeMessageBody, accounts, rules, alwaysAllow, alwaysFilterSenders, nuancedDomains, trainedExamples, senderNotes, excludedContactEmails
     }
 
     public init(from decoder: Decoder) throws {
@@ -375,6 +378,7 @@ public struct FilterSettings: Codable, Equatable, Sendable {
         nuancedDomains = try c.decodeIfPresent([String].self, forKey: .nuancedDomains) ?? []
         trainedExamples = ((try? c.decodeIfPresent([Lossy<TrainedExample>].self, forKey: .trainedExamples)) ?? []).compactMap(\.value)
         senderNotes = ((try? c.decodeIfPresent([Lossy<SenderNote>].self, forKey: .senderNotes)) ?? []).compactMap(\.value)
+        excludedContactEmails = try c.decodeIfPresent([String].self, forKey: .excludedContactEmails) ?? []
         knownSenders = []
         knownSenderHashes = []
     }

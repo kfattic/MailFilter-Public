@@ -113,6 +113,7 @@ public final class Engine {
     public var mailKitTriggerCount: Int = 0
     private var lastAgeSweepDate: Date?
     public var onKeptNotification: ((FilterDecision) -> Void)?
+    public var excludedContactEmails: [String] = []
     public var launchAtLogin: Bool = false
     public var launchAtLoginNeedsApproval: Bool = false
     public var launchAtLoginStatusText: String = ""
@@ -198,12 +199,34 @@ public final class Engine {
             _ = await KnownSenders.requestContactsAccessIfNeeded()
         }
         // Contacts-only (instant, 0 AppleEvents to Mail.app so Mail is never blocked or relaunched).
-        await knownSenders.rebuild(sentRecipients: [])
+        let excludedSet = Set(excludedContactEmails.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        await knownSenders.rebuild(sentRecipients: [], excludedEmails: excludedSet)
         cachedKnownSenders = await knownSenders.snapshot()
         knownSendersCount = cachedKnownSenders.count
         lastKnownSendersRefresh = Date()
         syncExtensionConfig()
-        store.appendLog("ALLOW rebuilt known contacts count=\(knownSendersCount)")
+        store.appendLog("ALLOW rebuilt known contacts count=\(knownSendersCount) excluded=\(excludedSet.count)")
+    }
+
+    public func setExcludedContactEmails(_ emails: [String]) async {
+        let normalized = Array(Set(
+            emails.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && $0.contains("@") }
+        )).sorted()
+        excludedContactEmails = normalized
+        persistState()
+        await refreshKnownSenders(requestContactsPrompt: false)
+    }
+
+    public func auditContactsWithAI(onProgress: @escaping @MainActor (Int, Int) -> Void) async -> [ContactAuditResult] {
+        let ok = await KnownSenders.requestContactsAccessIfNeeded()
+        guard ok else { return [] }
+        let entries = KnownSenders.contactEntries()
+        return await ContactAuditor.audit(entries: entries) { done, total in
+            Task { @MainActor in
+                onProgress(done, total)
+            }
+        }
     }
 
     public func clearPendingQueue() {
@@ -336,6 +359,7 @@ public final class Engine {
         nuancedDomains = state.settings.nuancedDomains
         trainedExamples = state.settings.trainedExamples
         senderNotes = state.settings.senderNotes
+        excludedContactEmails = state.settings.excludedContactEmails
         decisions = Array(state.decisions.prefix(2000)).map { item in
             guard item.status == .error else { return item }
             var copy = item
@@ -1409,6 +1433,7 @@ public final class Engine {
             nuancedDomains: nuancedDomains,
             trainedExamples: trainedExamples,
             senderNotes: senderNotes,
+            excludedContactEmails: excludedContactEmails,
             knownSenders: cachedKnownSenders
         )
     }
@@ -1660,6 +1685,15 @@ public final class Engine {
     private func reevaluateDecisionWithSmartNote(id: UUID) async {
         guard let idx = decisions.firstIndex(where: { $0.id == id }) else { return }
         let current = decisions[idx]
+        var snippet = ""
+        if current.status == .kept && mailBridge.isMailRunning() {
+            if case .text(let fetched) = await mailBridge.fetchMessageSnippetResult(
+                messageID: current.messageID,
+                accountName: current.accountName
+            ) {
+                snippet = fetched
+            }
+        }
         let msg = IncomingMessage(
             messageID: current.messageID,
             accountName: current.accountName,
@@ -1667,7 +1701,7 @@ public final class Engine {
             senderName: current.senderName,
             senderEmail: current.senderEmail,
             subject: current.subject,
-            snippet: "",
+            snippet: snippet,
             receivedAt: current.receivedAt,
             wasRepliedTo: false
         )

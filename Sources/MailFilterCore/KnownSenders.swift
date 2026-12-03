@@ -1,6 +1,21 @@
 import Contacts
 import Foundation
 
+public struct ContactEntry: Identifiable, Hashable, Sendable {
+    public var id: String { email }
+    public let email: String
+    public let displayName: String
+    public let organization: String
+    public let isOrganizationCard: Bool
+
+    public init(email: String, displayName: String, organization: String, isOrganizationCard: Bool) {
+        self.email = email
+        self.displayName = displayName
+        self.organization = organization
+        self.isOrganizationCard = isOrganizationCard
+    }
+}
+
 /// In-memory set of known correspondents (Contacts + recent Sent recipients). Never leaves the Mac.
 public actor KnownSenders {
     public private(set) var addresses: Set<String> = []
@@ -21,13 +36,17 @@ public actor KnownSenders {
         addresses.count
     }
 
-    public func rebuild(sentRecipients: [String]) async {
+    public func rebuild(sentRecipients: [String], excludedEmails: Set<String> = []) async {
         var set = Set(
             sentRecipients
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                 .filter { !$0.isEmpty && $0.contains("@") }
         )
         set.formUnion(Self.contactEmails())
+        if !excludedEmails.isEmpty {
+            let excludedLower = Set(excludedEmails.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            set.subtract(excludedLower)
+        }
         addresses = set
         builtAt = Date()
     }
@@ -45,21 +64,45 @@ public actor KnownSenders {
         }
     }
 
-    public static func contactEmails() -> Set<String> {
+    public static func contactEntries() -> [ContactEntry] {
         guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else { return [] }
         let store = CNContactStore()
-        let req = CNContactFetchRequest(keysToFetch: [CNContactEmailAddressesKey as CNKeyDescriptor])
-        var out = Set<String>()
+        let keys: [CNKeyDescriptor] = [
+            CNContactTypeKey as CNKeyDescriptor,
+            CNContactGivenNameKey as CNKeyDescriptor,
+            CNContactFamilyNameKey as CNKeyDescriptor,
+            CNContactOrganizationNameKey as CNKeyDescriptor,
+            CNContactEmailAddressesKey as CNKeyDescriptor,
+        ]
+        let req = CNContactFetchRequest(keysToFetch: keys)
+        var byEmail: [String: ContactEntry] = [:]
         try? store.enumerateContacts(with: req) { contact, _ in
+            let given = contact.givenName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let family = contact.familyName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let org = contact.organizationName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fullName = "\(given) \(family)".trimmingCharacters(in: .whitespaces)
+            let isOrg = (contact.contactType == .organization) || fullName.isEmpty
+            let display = fullName.isEmpty ? (org.isEmpty ? "(No Name)" : org) : fullName
+
             for item in contact.emailAddresses {
                 let email = (item.value as String)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
-                if !email.isEmpty && email.contains("@") {
-                    out.insert(email)
+                guard !email.isEmpty, email.contains("@") else { continue }
+                if byEmail[email] == nil {
+                    byEmail[email] = ContactEntry(
+                        email: email,
+                        displayName: display,
+                        organization: org,
+                        isOrganizationCard: isOrg
+                    )
                 }
             }
         }
-        return out
+        return byEmail.values.sorted { $0.email < $1.email }
+    }
+
+    public static func contactEmails() -> Set<String> {
+        Set(contactEntries().map(\.email))
     }
 }

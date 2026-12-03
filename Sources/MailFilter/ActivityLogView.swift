@@ -387,10 +387,10 @@ private struct ActivityRow: View {
                 }
 
                 HStack(spacing: 6) {
-                    Button(hasSmartNote ? "Teach Why" : "Why?", action: onToggleInspector)
+                    Button(hasSmartNote ? "AI Note ✓" : "Train", action: onToggleInspector)
                         .font(.system(size: fontSize - 1.5))
                         .buttonStyle(.bordered)
-                        .tint(isInspectorOpen ? Color.accentColor : nil)
+                        .tint(isInspectorOpen ? Color.accentColor : (hasSmartNote ? Color.purple : nil))
 
                     if decision.status.isFilteredOrWouldMove || decision.status == .error {
                         Button("Keep & Allow", action: onKeep)
