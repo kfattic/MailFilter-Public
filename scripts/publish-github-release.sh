@@ -11,6 +11,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION="${1:?version}"
 NOTES="${2:-<li>MailFilter $VERSION</li>}"
+NOTES_MD="${3:-$(python3 -c '
+import html, re, sys
+s = sys.argv[1]
+items = re.findall(r"<li[^>]*>(.*?)</li>", s, flags=re.I | re.S)
+if not items:
+    items = [s]
+out = []
+for it in items:
+    it = re.sub(r"<b[^>]*>(.*?)</b>", r"**\1**", it, flags=re.I | re.S)
+    it = re.sub(r"<[^>]+>", "", it)
+    it = html.unescape(" ".join(it.split()))
+    if it:
+        out.append("- " + it)
+print("\n".join(out) if out else s)
+' "$NOTES")}"
 REPO="${GITHUB_REPO:-kfattic/MailFilter-Public}"
 ZIP="dist/MailFilter-$VERSION.zip"
 PKG="dist/MailFilter-$VERSION.pkg"
@@ -53,8 +68,9 @@ EOF
 
 if gh release view "v$VERSION" --repo "$REPO" >/dev/null 2>&1; then
   gh release upload "v$VERSION" "$ZIP" "$PKG" "$W/appcast.xml" --repo "$REPO" --clobber
+  gh release edit "v$VERSION" --repo "$REPO" --title "MailFilter $VERSION" --notes "$NOTES_MD"
 else
-  gh release create "v$VERSION" "$ZIP" "$PKG" "$W/appcast.xml" --repo "$REPO" --title "MailFilter $VERSION" --notes "Release $VERSION (build $BUILD)"
+  gh release create "v$VERSION" "$ZIP" "$PKG" "$W/appcast.xml" --repo "$REPO" --title "MailFilter $VERSION" --notes "$NOTES_MD"
 fi
 
 STATUS="OK    GitHub Release v$VERSION published on $REPO with appcast.xml"
