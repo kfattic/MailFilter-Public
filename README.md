@@ -8,7 +8,7 @@ A native macOS app and bundled MailKit extension that keeps Apple Mail Inboxes f
 
 ## Features
 
-- **100% On-Device Triage:** Uses macOS `FoundationModels` (`SystemLanguageModel`) locally on Apple Silicon (with an optional local-only Ollama fallback) to evaluate incoming email against your plain-English rules.
+- **100% On-Device Filtering:** Uses macOS `FoundationModels` (`SystemLanguageModel`) locally on Apple Silicon (with an optional local-only Ollama fallback) to evaluate incoming email against your plain-English rules.
 - **Instant MailKit Extension:** Receives real-time new-mail notifications from Apple Mail via a sandboxed App Group drop-box (`MailFilterExtension.appex`) with automatic background safety-net checks.
 - **Safe & Reversible:** Starts in **Training Mode (Dry Run)**, protects replied threads and Contacts (`KnownSenders`), caps automatic retries, and restores any filtered message back to Inbox in one click.
 - **Per-Sender Smart Notes & Nuanced Domains:** Teach Apple Intelligence custom per-sender rules (`Why?` / `Teach Why`) or mark entire work/school domains under **Nuanced Domains** so MailFilter always inspects both Subject and Body before filtering.
