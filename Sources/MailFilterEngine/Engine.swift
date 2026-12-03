@@ -119,6 +119,9 @@ public final class Engine {
     private let mailBridge: any MailBridging
     private let classifier: any Classifying
     private let dropBoxDirectory: URL?
+    private var configContainerDirectory: URL? {
+        dropBoxDirectory?.deletingLastPathComponent()
+    }
     private let knownSenders = KnownSenders()
     private var cachedKnownSenders: Set<String> = []
     private var lastKnownSendersRefresh: Date?
@@ -152,6 +155,7 @@ public final class Engine {
         let hadLegacyErrors = state.decisions.contains { $0.status == .error }
         applyLoadedState(state)
         isBootstrapped = true
+        syncExtensionConfig()
         if hadLegacyErrors {
             persistState()
         }
@@ -178,6 +182,7 @@ public final class Engine {
             lastScanDate: lastScanDate
         )
         try? store.save(state)
+        syncExtensionConfig()
     }
 
     public func refreshKnownSenders(requestContactsPrompt: Bool) async {
@@ -189,6 +194,7 @@ public final class Engine {
         cachedKnownSenders = await knownSenders.snapshot()
         knownSendersCount = cachedKnownSenders.count
         lastKnownSendersRefresh = Date()
+        syncExtensionConfig()
         store.appendLog("ALLOW rebuilt known contacts count=\(knownSendersCount)")
     }
 
@@ -1087,6 +1093,14 @@ public final class Engine {
         account: AccountConfig,
         settings: FilterSettings
     ) async -> String? {
+        if !msg.snippet.isEmpty {
+            return msg.snippet
+        }
+        // 0ms deterministic rules never need an AppleScript body fetch.
+        if PromptBuilder.shouldBypass(message: msg, settings: settings) != nil ||
+            PromptBuilder.shouldAutoFilter(message: msg, settings: settings) != nil {
+            return ""
+        }
         let nuanced = PromptBuilder.isNuancedSender(msg.senderEmail, settings: settings)
         guard settings.includeMessageBody || nuanced else { return "" }
         for attempt in 0..<2 {
@@ -1198,6 +1212,28 @@ public final class Engine {
             return
         }
 
+        if let pre = event.precomputedDecision {
+            guard claim(event.messageID) else {
+                outcome = "already seen or in flight"
+                return
+            }
+            defer { release(event.messageID) }
+
+            upsertDecision(pre)
+            markSeen(pre.messageID)
+            schedulePersistState()
+            if pre.status == .moved {
+                clearAlert()
+                statusLine = "MailKit moved 1 (\(pre.accountTag))"
+                store.appendLog("MAILKIT-NATIVE [\(pre.accountTag)] \(pre.logRef) moved -> \(pre.destinationFolder) engine=\(pre.engineUsed ?? "-")")
+                outcome = "moved (native)"
+            } else {
+                store.appendLog("MAILKIT-NATIVE [\(pre.accountTag)] \(pre.logRef) \(pre.status.rawValue) engine=\(pre.engineUsed ?? "-")")
+                outcome = "\(pre.status.rawValue) (native)"
+            }
+            return
+        }
+
         let maxAgeSeconds = Double(max(1, maxAgeHours)) * 3600
         guard Date().timeIntervalSince(event.receivedAt) <= maxAgeSeconds else {
             outcome = "older than lookback"
@@ -1205,7 +1241,7 @@ public final class Engine {
         }
 
         let settingsSnapshot = currentSettings()
-        guard let account = Self.matchAccount(for: event.recipientEmails, in: settingsSnapshot.accounts) else {
+        guard let account = AccountMatcher.matchAccount(for: event.recipientEmails, in: settingsSnapshot.accounts) else {
             outcome = "no matching enabled account"
             return
         }
@@ -1224,7 +1260,7 @@ public final class Engine {
             senderName: parsedSender.name,
             senderEmail: parsedSender.email,
             subject: event.subject.isEmpty ? "(No Subject)" : event.subject,
-            snippet: "",
+            snippet: event.snippet ?? "",
             receivedAt: event.receivedAt,
             wasRepliedTo: false
         )
@@ -1310,27 +1346,6 @@ public final class Engine {
         }
     }
 
-    private static func matchAccount(for recipientEmails: [String], in accounts: [AccountConfig]) -> AccountConfig? {
-        let enabled = accounts.filter(\.enabled)
-        let recips = recipientEmails.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        for r in recips where !r.isEmpty {
-            if let exact = enabled.first(where: { $0.emailHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == r }) {
-                return exact
-            }
-        }
-        for r in recips where !r.isEmpty {
-            if let domain = r.split(separator: "@").last.map(String.init), !domain.isEmpty {
-                if let match = enabled.first(where: {
-                    let hintDomain = $0.emailHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().split(separator: "@").last.map(String.init) ?? ""
-                    return !hintDomain.isEmpty && hintDomain == domain
-                }) {
-                    return match
-                }
-            }
-        }
-        return enabled.count == 1 ? enabled.first : nil
-    }
-
     private func mergeDiscoveredAccounts(_ discovered: [AccountConfig]) {
         var merged: [AccountConfig] = []
         for d in discovered {
@@ -1398,13 +1413,21 @@ public final class Engine {
 
     private func persistState() {
         persistTask?.cancel()
+        let settings = currentSettings()
         let state = PersistedState(
-            settings: currentSettings(),
+            settings: settings,
             decisions: decisions,
             seenMessageIDs: seenOrder,
             lastScanDate: lastScanDate
         )
         store.saveAsync(state)
+        syncExtensionConfig(with: settings)
+    }
+
+    private func syncExtensionConfig(with settings: FilterSettings? = nil) {
+        let resolved = settings ?? currentSettings()
+        let config = ExtensionConfig(settings: resolved, knownSenders: Array(cachedKnownSenders))
+        MailKitDropBox.writeConfig(config, to: configContainerDirectory)
     }
 
     /// Strict auto-retry candidates (Claude B1): only failed live Auto-Move rows, capped at 5 attempts / 6h.
@@ -1550,7 +1573,7 @@ public final class Engine {
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
-                let configured = self.pollIntervalSeconds > 0 ? max(15, self.pollIntervalSeconds) : 120
+                let configured = self.pollIntervalSeconds > 0 ? max(15, self.pollIntervalSeconds) : 900
                 let mailKitFresh = self.lastMailKitTriggerDate.map { Date().timeIntervalSince($0) < 30 * 60 } ?? false
                 let sleepDuration = mailKitFresh ? max(configured, 600) : configured
                 try? await Task.sleep(for: .seconds(sleepDuration))

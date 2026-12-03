@@ -10,7 +10,7 @@ set -euo pipefail
 step(){ STATUS="ERROR: failed at: $1"; echo; echo "==> $1"; }
 
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-1.4.5}"
+VERSION="${VERSION:-1.5.0}"
 BUILD="${BUILD:-$(date +%Y%m%d%H%M)}"
 BUNDLE_ID="${BUNDLE_ID:-io.github.kfattic.mailfilter}"
 TEAM_ID="${TEAM_ID:-}"
@@ -47,10 +47,14 @@ cp "$BIN" "$W/app/Contents/MacOS/$EXE"
 
 EXT_APPEX="$W/app/Contents/PlugIns/MailFilterExtension.appex"
 EXT_BIN="$EXT_APPEX/Contents/MacOS/MailFilterExtension"
-swiftc -O -target arm64-apple-macosx26.0 -parse-as-library \
-  -framework Foundation -framework MailKit \
+swiftc -O -swift-version 5 -target arm64-apple-macosx26.0 -parse-as-library \
+  -framework Foundation -framework MailKit -framework FoundationModels \
   -Xlinker -e -Xlinker _NSExtensionMain \
+  Sources/MailFilterCore/Models.swift \
+  Sources/MailFilterCore/PromptBuilder.swift \
+  Sources/MailFilterCore/AIClassifier.swift \
   Sources/MailFilterCore/MailKitEvent.swift \
+  Sources/MailFilterCore/RFC822Snippet.swift \
   Sources/MailFilterExtension/MailFilterExtension.swift \
   -o "$EXT_BIN"
 

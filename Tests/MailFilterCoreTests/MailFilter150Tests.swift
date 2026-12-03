@@ -1,0 +1,249 @@
+import Foundation
+import Testing
+@testable import MailFilterCore
+@testable import MailFilterEngine
+
+final class RecordingBridge150: MailBridging, @unchecked Sendable {
+    private let lock = NSLock()
+    var snippetCalls = 0
+    var moveCalls = 0
+    var batchCalls = 0
+    var headersToReturn: [IncomingMessage] = []
+
+    func isMailRunning() -> Bool { true }
+    func discoverAccounts() async throws -> [AccountConfig] { [] }
+    func fetchRecentInboxHeaders(accountName: String, maxCount: Int, maxAgeHours: Int, skipIDs: [String]) async throws -> [IncomingMessage] {
+        headersToReturn
+    }
+    func fetchMessageSnippetResult(messageID: String, accountName: String) async -> MailBridge.SnippetResult {
+        lock.lock(); snippetCalls += 1; lock.unlock()
+        return .text("Fetched from Mail")
+    }
+    func moveMessage(messageID: String, accountName: String, fromMailbox: String, toMailbox: String, scanWindow: Int, timeoutSeconds: Int) async throws {
+        lock.lock(); moveCalls += 1; lock.unlock()
+    }
+    func moveMessagesBatch(messageIDs: [String], accountName: String, fromMailbox: String, toMailbox: String, maxMoves: Int, scanWindow: Int, timeoutSeconds: Int) async throws -> [String] {
+        lock.lock(); batchCalls += 1; lock.unlock()
+        return messageIDs
+    }
+    func openMessage(messageID: String, accountName: String, mailboxName: String) async throws {}
+    func fetchSentRecipients(limit: Int) async throws -> [String] { [] }
+}
+
+struct RecordingClassifier150: Classifying {
+    func classify(message: IncomingMessage, settings: FilterSettings) async throws -> ClassificationResult {
+        if let bypass = PromptBuilder.shouldBypass(message: message, settings: settings) {
+            return ClassificationResult(shouldFilter: false, matchedRule: nil, reason: bypass, confidence: 100, engineUsed: "Rule Bypass")
+        }
+        if let auto = PromptBuilder.shouldAutoFilter(message: message, settings: settings) {
+            return ClassificationResult(shouldFilter: true, matchedRule: "Trained Filter", reason: auto, confidence: 100, engineUsed: "Trained Rule")
+        }
+        return ClassificationResult(shouldFilter: false, matchedRule: nil, reason: "Kept: \(message.snippet)", confidence: 90, engineUsed: "Apple Intelligence")
+    }
+}
+
+private func tempDir150(_ name: String) -> URL {
+    FileManager.default.temporaryDirectory.appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
+}
+
+@Suite("MailFilter 1.5.0 Native MailKit + RFC822")
+struct MailFilter150Tests {
+    @Test("RFC822Snippet extracts plain text")
+    func rfc822PlainText() {
+        let raw = "From: a@example.com\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello world!\r\nSecond line."
+        let out = RFC822Snippet.extract(from: Data(raw.utf8))
+        #expect(out == "Hello world! Second line.")
+    }
+
+    @Test("RFC822Snippet decodes quoted-printable and base64")
+    func rfc822Encodings() {
+        let qp = "Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nSave=2025=25=\r\ntoday!"
+        #expect(RFC822Snippet.extract(from: Data(qp.utf8)) == "Save 25%today!")
+
+        let b64Body = Data("Base64 promo deal".utf8).base64EncodedString()
+        let b64 = "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n\(b64Body)"
+        #expect(RFC822Snippet.extract(from: Data(b64.utf8)) == "Base64 promo deal")
+    }
+
+    @Test("RFC822Snippet prefers text/plain in multipart/alternative and falls back to stripped HTML")
+    func rfc822MultipartAndHTML() {
+        let multi = """
+        Content-Type: multipart/alternative; boundary="b123"\r\n\r\n--b123\r\nContent-Type: text/plain\r\n\r\nPlain part wins\r\n--b123\r\nContent-Type: text/html\r\n\r\n<html><body>HTML part</body></html>\r\n--b123--\r\n
+        """
+        #expect(RFC822Snippet.extract(from: Data(multi.utf8)) == "Plain part wins")
+
+        let htmlOnly = "Content-Type: text/html\r\n\r\n<style>p{color:red}</style><script>alert(1)</script><p>Big&nbsp;Sale &amp; More</p>"
+        #expect(RFC822Snippet.extract(from: Data(htmlOnly.utf8)) == "Big Sale & More")
+    }
+
+    @Test("ExtensionConfig round-trips with knownSenders and 0600 permissions")
+    func extensionConfigRoundTrip() throws {
+        let container = tempDir150("mf-cfg")
+        var settings = FilterSettings()
+        settings.dryRun = false
+        settings.includeMessageBody = true
+        let cfg = ExtensionConfig(settings: settings, knownSenders: ["friend@example.com"])
+        #expect(MailKitDropBox.writeConfig(cfg, to: container))
+
+        let url = try #require(MailKitDropBox.configURL(in: container))
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        let loaded = try #require(MailKitDropBox.readConfig(from: container))
+        #expect(loaded.settings.dryRun == false)
+        #expect(loaded.settings.includeMessageBody == true)
+        #expect(loaded.resolvedSettings().knownSenders == ["friend@example.com"])
+    }
+
+    @Test("AccountMatcher.isNativeJunkFolder detects Junk, Junk Email, Spam only")
+    func nativeJunkCheck() {
+        #expect(AccountMatcher.isNativeJunkFolder("Junk"))
+        #expect(AccountMatcher.isNativeJunkFolder("Junk Email"))
+        #expect(AccountMatcher.isNativeJunkFolder("spam"))
+        #expect(!AccountMatcher.isNativeJunkFolder("Filtered"))
+        #expect(!AccountMatcher.isNativeJunkFolder("INBOX"))
+    }
+
+    @MainActor
+    @Test("Engine ingests precomputedDecision with zero MailBridge calls")
+    func enginePrecomputedDecision() async {
+        let bridge = RecordingBridge150()
+        let base = tempDir150("mf-pre")
+        let dropbox = base.appendingPathComponent("events", isDirectory: true)
+        let engine = Engine(
+            store: FilterStore(baseDirectory: tempDir150("mf-pre-store")),
+            mailBridge: bridge,
+            classifier: RecordingClassifier150(),
+            dropBoxDirectory: dropbox
+        )
+        engine.dryRun = false
+
+        let movedDecision = FilterDecision(
+            messageID: "native-1",
+            accountName: "Personal",
+            accountTag: "Personal",
+            senderName: "Deals",
+            senderEmail: "deals@shop.example",
+            subject: "50% off",
+            receivedAt: Date(),
+            status: .moved,
+            matchedRule: "Trained Filter",
+            reason: "Always Filter sender",
+            confidence: 100,
+            destinationFolder: "Junk",
+            engineUsed: "Trained Rule (Native)",
+            latencyMs: 0
+        )
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "native-1",
+            senderRaw: "Deals <deals@shop.example>",
+            subject: "50% off",
+            recipientEmails: ["alex@example.com"],
+            receivedAt: Date(),
+            precomputedDecision: movedDecision
+        ))
+
+        let keptDecision = FilterDecision(
+            messageID: "native-2",
+            accountName: "Personal",
+            accountTag: "Personal",
+            senderName: "Sam",
+            senderEmail: "sam@example.com",
+            subject: "Lunch",
+            receivedAt: Date(),
+            status: .kept,
+            matchedRule: nil,
+            reason: "Known correspondent",
+            confidence: 100,
+            destinationFolder: "Junk",
+            engineUsed: "Rule Bypass",
+            latencyMs: 0
+        )
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "native-2",
+            senderRaw: "Sam <sam@example.com>",
+            subject: "Lunch",
+            recipientEmails: ["alex@example.com"],
+            receivedAt: Date(),
+            precomputedDecision: keptDecision
+        ))
+
+        #expect(engine.decisions.count == 2)
+        #expect(engine.decisions.first { $0.messageID == "native-1" }?.status == .moved)
+        #expect(engine.decisions.first { $0.messageID == "native-2" }?.status == .kept)
+        #expect(bridge.snippetCalls == 0)
+        #expect(bridge.moveCalls == 0)
+        #expect(bridge.batchCalls == 0)
+    }
+
+    @MainActor
+    @Test("Engine skips snippet AppleScript when event.snippet is pre-populated")
+    func engineSkipsSnippetWhenProvided() async {
+        let bridge = RecordingBridge150()
+        let engine = Engine(
+            store: FilterStore(baseDirectory: tempDir150("mf-snip")),
+            mailBridge: bridge,
+            classifier: RecordingClassifier150()
+        )
+        engine.accounts = [AccountConfig(id: "Personal", displayName: "Personal", emailHint: "alex@example.com", enabled: true, destinationFolder: "Filtered", availableFolders: ["Filtered"])]
+        engine.includeMessageBody = true
+
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "snip-1",
+            senderRaw: "Sender <news@example.com>",
+            subject: "Weekly",
+            recipientEmails: ["alex@example.com"],
+            receivedAt: Date(),
+            snippet: "Already extracted natively"
+        ))
+
+        #expect(bridge.snippetCalls == 0)
+        #expect(engine.decisions.first?.reason == "Kept: Already extracted natively")
+    }
+
+    @MainActor
+    @Test("scanNow skips AppleScript snippet fetch for 0ms deterministic rules")
+    func scanNowSkipsSnippetForDeterministicRules() async {
+        let bridge = RecordingBridge150()
+        bridge.headersToReturn = [
+            IncomingMessage(
+                messageID: "det-1",
+                accountName: "Personal",
+                senderRaw: "Spammer <spam@shop.example>",
+                senderName: "Spammer",
+                senderEmail: "spam@shop.example",
+                subject: "Buy now",
+                snippet: "",
+                receivedAt: Date(),
+                wasRepliedTo: false
+            ),
+            IncomingMessage(
+                messageID: "det-2",
+                accountName: "Personal",
+                senderRaw: "VIP <vip@example.com>",
+                senderName: "VIP",
+                senderEmail: "vip@example.com",
+                subject: "Hello",
+                snippet: "",
+                receivedAt: Date(),
+                wasRepliedTo: false
+            ),
+        ]
+        let engine = Engine(
+            store: FilterStore(baseDirectory: tempDir150("mf-det")),
+            mailBridge: bridge,
+            classifier: RecordingClassifier150()
+        )
+        engine.accounts = [AccountConfig(id: "Personal", displayName: "Personal", emailHint: "alex@example.com", enabled: true, destinationFolder: "Junk", availableFolders: ["Junk"])]
+        engine.includeMessageBody = true
+        engine.dryRun = true
+        engine.alwaysFilterSenders = ["spam@shop.example"]
+        engine.alwaysAllow = ["vip@example.com"]
+
+        await engine.scanNow(manual: true)
+
+        #expect(bridge.snippetCalls == 0)
+        #expect(engine.decisions.count == 2)
+    }
+}
