@@ -13,7 +13,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
     private static var askedForBody: Set<String> = []
 
     var requiredHeaders: [String] {
-        ["message-id", "list-unsubscribe", "list-unsubscribe-post"]
+        ["message-id", "list-unsubscribe", "list-unsubscribe-post", "x-apple-movetofolder", "x-apple-action"]
     }
 
     func decideAction(
@@ -349,6 +349,9 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
             let unsub = message.headers?["list-unsubscribe"]?.first ?? message.headers?["List-Unsubscribe"]?.first
             let post = message.headers?["list-unsubscribe-post"]?.first ?? message.headers?["List-Unsubscribe-Post"]?.first
             enriched.unsubscribeInfo = UnsubscribeSupport.parse(listUnsubscribe: unsub, listUnsubscribePost: post)
+        }
+        if enriched.serverJunkFolder == nil {
+            enriched.serverJunkFolder = MailKitIncomingEvent.detectServerJunkFolder(headers: message.headers)
         }
         guard MailKitDropBox.writeEvent(enriched) else { return }
         DistributedNotificationCenter.default().postNotificationName(

@@ -118,6 +118,7 @@ final class Updates: NSObject, SPUUpdaterDelegate {
     nonisolated func updater(_ updater: SPUUpdater, userDidMake choice: SPUUserUpdateChoice, forUpdate updateItem: SUAppcastItem, state: SPUUserUpdateState) {
         guard choice == .install else { return }
         beginElevationIfNeeded(version: updateItem.displayVersionString)
+        waitForElevation(timeout: 60)
     }
 
     nonisolated func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {

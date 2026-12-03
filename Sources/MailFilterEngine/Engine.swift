@@ -1264,6 +1264,9 @@ public final class Engine {
 
             upsertDecision(pre)
             recordSubscriptionIfPresent(event: event, decision: pre)
+            if pre.status == .kept {
+                await handleServerJunkIfNeeded(event: event, decision: pre)
+            }
             markSeen(pre.messageID)
             schedulePersistState()
             if pre.status == .moved {
@@ -1321,6 +1324,9 @@ public final class Engine {
         }
         upsertDecision(decision)
         recordSubscriptionIfPresent(event: event, decision: decision)
+        if decision.status == .kept {
+            await handleServerJunkIfNeeded(event: event, decision: decision)
+        }
         markSeen(msg.messageID)
         schedulePersistState()
 
@@ -1842,6 +1848,66 @@ public final class Engine {
         if queuedAny {
             persistState()
             scheduleQueuedMoveFlush(delaySeconds: 1.5)
+        }
+    }
+
+    private func handleServerJunkIfNeeded(event: MailKitIncomingEvent, decision: FilterDecision) async {
+        guard let serverJunk = event.serverJunkFolder?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !serverJunk.isEmpty,
+              decision.status == .kept,
+              let idx = decisions.firstIndex(where: { $0.id == decision.id }) else {
+            return
+        }
+        let settingsSnapshot = currentSettings()
+        let emailLow = decision.senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let domainLow = emailLow.split(separator: "@").last.map(String.init) ?? ""
+        let isExplicitAlwaysAllow = decision.reason.hasPrefix("Always Allow")
+            || settingsSnapshot.alwaysAllow.contains { entry in
+                let e = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !e.isEmpty && (e == emailLow || (!domainLow.isEmpty && (e == domainLow || e == "@\(domainLow)")))
+            }
+
+        if isExplicitAlwaysAllow {
+            decisions[idx].destinationFolder = serverJunk
+            if mailBridge.isMailRunning() {
+                do {
+                    try await mailBridge.moveMessage(
+                        messageID: decision.messageID,
+                        accountName: decision.accountName,
+                        fromMailbox: serverJunk,
+                        toMailbox: "INBOX",
+                        scanWindow: 100,
+                        timeoutSeconds: 25
+                    )
+                    if let liveIdx = decisions.firstIndex(where: { $0.id == decision.id }) {
+                        decisions[liveIdx].status = .undone
+                        decisions[liveIdx].reason = "Rescued from \(serverJunk) to Inbox (Always Allow)"
+                        decisions[liveIdx].restoreAttempts = nil
+                        decisions[liveIdx].restoreFirstTry = nil
+                    }
+                    persistState()
+                    store.appendLog("RESCUE [\(decision.accountTag)] \(decision.logRef) \(serverJunk) -> INBOX (Always Allow)")
+                    statusLine = "Rescued 1 from \(serverJunk) (\(decision.accountTag))"
+                    return
+                } catch {
+                    store.appendLog("ERROR rescue [\(decision.accountTag)] \(decision.logRef): \(error.localizedDescription)")
+                }
+            }
+            if let liveIdx = decisions.firstIndex(where: { $0.id == decision.id }) {
+                decisions[liveIdx].status = .undone
+                decisions[liveIdx].reason = "Rescuing from \(serverJunk) (retrying…)"
+                decisions[liveIdx].restoreAttempts = 1
+                decisions[liveIdx].restoreFirstTry = Date()
+            }
+            persistState()
+            store.appendLog("RESCUE-DEFER [\(decision.accountTag)] \(decision.logRef) \(serverJunk) -> INBOX")
+        } else {
+            decisions[idx].destinationFolder = serverJunk
+            let prefix = "In \(serverJunk) (server filter) · "
+            if !decisions[idx].reason.hasPrefix(prefix) {
+                decisions[idx].reason = prefix + decisions[idx].reason
+            }
+            schedulePersistState()
         }
     }
 

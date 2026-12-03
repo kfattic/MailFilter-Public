@@ -218,6 +218,7 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
     public var snippet: String?
     public var precomputedDecision: FilterDecision?
     public var unsubscribeInfo: UnsubscribeInfo?
+    public var serverJunkFolder: String?
 
     public init(
         messageID: String,
@@ -227,7 +228,8 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
         receivedAt: Date,
         snippet: String? = nil,
         precomputedDecision: FilterDecision? = nil,
-        unsubscribeInfo: UnsubscribeInfo? = nil
+        unsubscribeInfo: UnsubscribeInfo? = nil,
+        serverJunkFolder: String? = nil
     ) {
         self.messageID = Self.normalizeMessageID(messageID)
         self.senderRaw = senderRaw
@@ -237,6 +239,26 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
         self.snippet = snippet
         self.precomputedDecision = precomputedDecision
         self.unsubscribeInfo = unsubscribeInfo
+        self.serverJunkFolder = serverJunkFolder
+    }
+
+    public static func detectServerJunkFolder(headers: [String: [String]]?) -> String? {
+        guard let headers else { return nil }
+        for (key, values) in headers {
+            if key.caseInsensitiveCompare("x-apple-movetofolder") == .orderedSame,
+               let first = values.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+               AccountMatcher.isNativeJunkFolder(first) {
+                return first
+            }
+        }
+        for (key, values) in headers {
+            if key.caseInsensitiveCompare("x-apple-action") == .orderedSame,
+               let first = values.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               first == "junk" || first.contains("/junk") {
+                return "Junk"
+            }
+        }
+        return nil
     }
 
     public static func normalizeMessageID(_ raw: String) -> String {

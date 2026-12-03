@@ -535,4 +535,55 @@ struct MailFilter150Tests {
         #expect(engine.subscriptions.first?.status == .ignoresUnsubscribe)
         #expect(engine.alwaysFilterSenders.contains("blast@spammer.example"))
     }
+
+    @Test("Server-junked Always Allow rescues to Inbox; non-allowlisted notes server folder")
+    @MainActor
+    func serverJunkRescueAndLabel() async {
+        #expect(MailKitIncomingEvent.detectServerJunkFolder(headers: ["X-Apple-Movetofolder": ["Junk"]]) == "Junk")
+        #expect(MailKitIncomingEvent.detectServerJunkFolder(headers: ["x-apple-action": ["BL/Junk"]]) == "Junk")
+        #expect(MailKitIncomingEvent.detectServerJunkFolder(headers: ["Subject": ["Hello"]]) == nil)
+
+        let dir = tempDir150("mf-rescue")
+        let bridge = RecordingBridge150()
+        let engine = Engine(
+            store: FilterStore(baseDirectory: dir),
+            mailBridge: bridge,
+            classifier: RecordingClassifier150()
+        )
+        engine.accounts = [AccountConfig(id: "Personal", displayName: "Personal", emailHint: "alex@example.com", enabled: true, destinationFolder: "Filtered", availableFolders: ["Filtered", "Junk"])]
+        engine.alwaysAllow = ["offers@travel.example"]
+
+        let allowed = FilterDecision(
+            messageID: "j-1", accountName: "Personal", accountTag: "Personal",
+            senderName: "Travel", senderEmail: "offers@travel.example", subject: "Top 20",
+            receivedAt: Date(), status: .kept, matchedRule: nil, reason: "Always Allow sender (offers@travel.example)",
+            confidence: 100, destinationFolder: "Filtered", engineUsed: "Rule Bypass"
+        )
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "j-1", senderRaw: "offers@travel.example", subject: "Top 20",
+            recipientEmails: ["alex@example.com"], receivedAt: Date(), precomputedDecision: allowed, serverJunkFolder: "Junk"
+        ))
+
+        let rescuedRow = engine.decisions.first { $0.messageID == "j-1" }
+        #expect(rescuedRow?.status == .undone)
+        #expect(rescuedRow?.reason == "Rescued from Junk to Inbox (Always Allow)")
+        #expect(bridge.moveCalls == 1)
+
+        let other = FilterDecision(
+            messageID: "j-2", accountName: "Personal", accountTag: "Personal",
+            senderName: "Other", senderEmail: "other@example.org", subject: "Newsletter",
+            receivedAt: Date(), status: .kept, matchedRule: nil, reason: "No filter rule matched",
+            confidence: 80, destinationFolder: "Filtered", engineUsed: "Apple Intelligence"
+        )
+        let otherEvent = MailKitIncomingEvent(
+            messageID: "j-2", senderRaw: "other@example.org", subject: "Newsletter",
+            recipientEmails: ["alex@example.com"], receivedAt: Date(), precomputedDecision: other, serverJunkFolder: "Junk"
+        )
+        await engine.handleMailKitEvent(otherEvent)
+
+        let otherRow = engine.decisions.first { $0.messageID == "j-2" }
+        #expect(otherRow?.status == .kept)
+        #expect(otherRow?.reason.hasPrefix("In Junk (server filter) · ") == true)
+        #expect(bridge.moveCalls == 1)
+    }
 }
