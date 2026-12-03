@@ -246,4 +246,15 @@ struct MailFilter150Tests {
         #expect(bridge.snippetCalls == 0)
         #expect(engine.decisions.count == 2)
     }
+
+    @Test("Smart Note takes highest priority and omits bulk-subdomain rule")
+    func smartNotePriorityInInstructions() {
+        let note = SenderNote(sender: "newsletters@email.localnews.example", displayName: "Local News", note: "Keep daily local news updates")
+        let withNote = PromptBuilder.buildInstructions(rules: FilterRule.defaults, trainedExamples: [], forSender: "newsletters@email.localnews.example", senderNote: note)
+        #expect(withNote.hasPrefix("HIGHEST PRIORITY — Custom User Note"))
+        #expect(!withNote.contains("bulk/newsletter subdomains"))
+
+        let withoutNote = PromptBuilder.buildInstructions(rules: FilterRule.defaults, trainedExamples: [], forSender: "newsletters@email.localnews.example", senderNote: nil)
+        #expect(withoutNote.contains("bulk/newsletter subdomains"))
+    }
 }
