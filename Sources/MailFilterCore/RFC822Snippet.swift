@@ -5,7 +5,8 @@ public enum RFC822Snippet {
     /// Never throws; returns `""` on malformed or unreadable payloads.
     public static func extract(from rawData: Data, limit: Int = 700) -> String {
         guard !rawData.isEmpty else { return "" }
-        let raw = String(data: rawData, encoding: .utf8) ?? String(data: rawData, encoding: .isoLatin1) ?? ""
+        let head = rawData.prefix(256 * 1024)
+        let raw = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) ?? ""
         guard !raw.isEmpty else { return "" }
         let extracted = extractPart(from: raw, depth: 0)
         return PromptBuilder.truncateSnippet(extracted, limit: limit)

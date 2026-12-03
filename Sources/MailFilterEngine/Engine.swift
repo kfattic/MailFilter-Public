@@ -135,6 +135,7 @@ public final class Engine {
     private var persistTask: Task<Void, Never>?
     private var backoffUntilByAccount: [String: Date] = [:]
     private var mailKitObserver: NSObjectProtocol?
+    private var lastExtensionConfigData: Data?
     private var isBootstrapped = false
 
     public init(
@@ -155,6 +156,7 @@ public final class Engine {
         let hadLegacyErrors = state.decisions.contains { $0.status == .error }
         applyLoadedState(state)
         isBootstrapped = true
+        MailKitDropBox.writeHeartbeat(to: configContainerDirectory)
         syncExtensionConfig()
         if hadLegacyErrors {
             persistState()
@@ -181,8 +183,12 @@ public final class Engine {
             seenMessageIDs: seenOrder,
             lastScanDate: lastScanDate
         )
-        try? store.save(state)
+        store.saveSync(state)
         syncExtensionConfig()
+    }
+
+    public func clearExtensionHeartbeat() {
+        MailKitDropBox.clearHeartbeat(in: configContainerDirectory)
     }
 
     public func refreshKnownSenders(requestContactsPrompt: Bool) async {
@@ -203,7 +209,7 @@ public final class Engine {
         for idx in decisions.indices where (decisions[idx].status == .wouldMove || decisions[idx].status == .error) && decisions[idx].notFoundInInbox != true {
             decisions[idx].notFoundInInbox = true
             decisions[idx].autoMoveAttempts = 5
-            decisions[idx].reason = "Cleared from queue by you"
+            decisions[idx].reason = "Removed from queue"
             cleared += 1
         }
         if cleared > 0 {
@@ -577,13 +583,14 @@ public final class Engine {
                         statusLine = "Moving \(remaining.count) filtered (\(account.shortTag))…"
                         do {
                             let expectedMax = min(remaining.count, 25)
+                            let scanWindow = max(60, settingsSnapshot.maxMessagesPerAccount + 20)
                             let moved = try await mailBridge.moveMessagesBatch(
                                 messageIDs: remaining,
                                 accountName: account.id,
                                 fromMailbox: "INBOX",
                                 toMailbox: account.destinationFolder,
                                 maxMoves: 25,
-                                scanWindow: 60,
+                                scanWindow: scanWindow,
                                 timeoutSeconds: 25
                             )
                             let movedSet = Set(moved)
@@ -600,7 +607,7 @@ public final class Engine {
                             }
                             if moved.count < expectedMax {
                                 if !remaining.isEmpty {
-                                    markNotFoundInInbox(ids: remaining, accountName: account.id)
+                                    markNotFoundInInbox(ids: remaining, accountName: account.id, scanWindow: scanWindow)
                                 }
                                 break
                             }
@@ -889,14 +896,15 @@ public final class Engine {
                 statusLine = "Moving \(groupTag): \(totalMoved)/\(pending.count)…"
                 do {
                     let expectedMax = min(remaining.count, 25)
+                    let scanWindow = manual ? 250 : 60
                     let moved = try await mailBridge.moveMessagesBatch(
                         messageIDs: remaining,
                         accountName: group.accountName,
                         fromMailbox: "INBOX",
                         toMailbox: group.destinationFolder,
                         maxMoves: 25,
-                        scanWindow: manual ? 80 : 60,
-                        timeoutSeconds: 20
+                        scanWindow: scanWindow,
+                        timeoutSeconds: manual ? 45 : 20
                     )
                     let movedSet = Set(moved)
                     for idx in decisions.indices where movedSet.contains(decisions[idx].messageID) && decisions[idx].status == .wouldMove {
@@ -916,7 +924,7 @@ public final class Engine {
                     if moved.count < expectedMax {
                         // We scanned the window once; any remaining IDs are no longer in recent Inbox (already moved).
                         if !remaining.isEmpty {
-                            markNotFoundInInbox(ids: remaining, accountName: group.accountName)
+                            markNotFoundInInbox(ids: remaining, accountName: group.accountName, scanWindow: scanWindow)
                         }
                         break
                     }
@@ -1079,12 +1087,12 @@ public final class Engine {
         }
     }
 
-    private func markNotFoundInInbox(ids: [String], accountName: String) {
+    private func markNotFoundInInbox(ids: [String], accountName: String, scanWindow: Int = 60) {
         let set = Set(ids)
         for idx in decisions.indices where set.contains(decisions[idx].messageID) && decisions[idx].accountName == accountName && decisions[idx].status == .wouldMove {
             decisions[idx].notFoundInInbox = true
             decisions[idx].autoMoveAttempts = 5
-            decisions[idx].reason = "No longer in recent Inbox (moved outside MailFilter or older)"
+            decisions[idx].reason = "Not found in the newest \(scanWindow) Inbox messages"
         }
     }
 
@@ -1426,15 +1434,27 @@ public final class Engine {
 
     private func syncExtensionConfig(with settings: FilterSettings? = nil) {
         let resolved = settings ?? currentSettings()
-        let config = ExtensionConfig(settings: resolved, knownSenders: Array(cachedKnownSenders))
-        MailKitDropBox.writeConfig(config, to: configContainerDirectory)
+        let hashes = cachedKnownSenders.map { MailKitDropBox.hashEmail($0) }.filter { !$0.isEmpty }.sorted()
+        let config = ExtensionConfig(settings: resolved, knownSenderHashes: hashes, updatedAt: Date(timeIntervalSince1970: 0))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let digest = try? encoder.encode(config)
+        if let digest, digest == lastExtensionConfigData {
+            return
+        }
+        lastExtensionConfigData = digest
+        let dir = configContainerDirectory
+        DispatchQueue.global(qos: .utility).async {
+            MailKitDropBox.writeConfig(config, to: dir)
+        }
     }
 
-    /// Strict auto-retry candidates (Claude B1): only failed live Auto-Move rows, capped at 5 attempts / 6h.
+    /// Strict auto-retry candidates (Claude B1): only failed live Auto-Move rows (or explicit user Filter), capped at 5 attempts / 6h.
     public func autoRetryCandidates(now: Date = Date()) -> [FilterDecision] {
         decisions.filter { d in
             guard d.status == .wouldMove,
-                  !d.isUserOverridden,
+                  (!d.isUserOverridden || d.isUserFiltered),
                   d.notFoundInInbox != true,
                   let attempts = d.autoMoveAttempts, attempts > 0, attempts < 5,
                   let first = d.autoMoveFirstTry, now.timeIntervalSince(first) < 6 * 3600 else {
@@ -1458,7 +1478,7 @@ public final class Engine {
 
     /// Rows shown to the human for Move Flagged / Move Now. Never includes AI-kept rows.
     public func pendingFlaggedDecisions() -> [FilterDecision] {
-        decisions.filter { ($0.status == .wouldMove || $0.status == .error) && !$0.isUserOverridden && $0.notFoundInInbox != true }
+        decisions.filter { ($0.status == .wouldMove || $0.status == .error) && (!$0.isUserOverridden || $0.isUserFiltered) && $0.notFoundInInbox != true }
     }
 
     private func recomputeCounts() {
@@ -1523,14 +1543,15 @@ public final class Engine {
 
         for d in weekDecisions {
             let eng = (d.engineUsed ?? "").lowercased()
+            let countedOverride = d.isUserOverridden && d.notFoundInInbox != true
             if d.usedNuancedContext == true || eng.contains("note") {
                 noteCount += 1
                 aiEvaluated += 1
-                if d.isUserOverridden { aiOverrides += 1 }
-            } else if eng.contains("apple") || eng.contains("ollama") || (eng.isEmpty && (d.confidence < 100 || d.isUserOverridden)) {
+                if countedOverride { aiOverrides += 1 }
+            } else if eng.contains("apple") || eng.contains("ollama") || (eng.isEmpty && (d.confidence < 100 || countedOverride)) {
                 aiCount += 1
                 aiEvaluated += 1
-                if d.isUserOverridden { aiOverrides += 1 }
+                if countedOverride { aiOverrides += 1 }
             } else {
                 rulesCount += 1
             }
@@ -1559,7 +1580,7 @@ public final class Engine {
                 return d.usedNuancedContext == true || eng.contains("apple") || eng.contains("ollama") || eng.contains("note") || (eng.isEmpty && (d.confidence < 100 || d.isUserOverridden))
             }
             let total = dayAI.count
-            let overridden = dayAI.filter(\.isUserOverridden).count
+            let overridden = dayAI.filter { $0.isUserOverridden && $0.notFoundInInbox != true }.count
             let pct = total > 0 ? Int((Double(total - overridden) / Double(total) * 100.0).rounded()) : 100
             let weekdayIdx = max(0, min(symbols.count - 1, cal.component(.weekday, from: dayDate) - 1))
             let label = offset == 0 ? "Today" : symbols[weekdayIdx]
@@ -1605,9 +1626,14 @@ public final class Engine {
     private func startQueueRetryLoop() {
         queueRetryTask?.cancel()
         queueRetryTask = Task { [weak self] in
+            var tick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, let self else { break }
+                tick += 1
+                if tick % 10 == 0 {
+                    MailKitDropBox.writeHeartbeat(to: self.configContainerDirectory)
+                }
                 self.updateDockBadge()
                 if self.paused { continue }
                 if !self.dryRun && !self.autoRetryCandidates().isEmpty {

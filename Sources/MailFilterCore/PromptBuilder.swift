@@ -85,7 +85,9 @@ public enum PromptBuilder {
             return nil
         }
 
-        if settings.protectRepliedThreads, !senderEmail.isEmpty, settings.knownSenders.contains(senderEmail) {
+        if settings.protectRepliedThreads, !senderEmail.isEmpty,
+           settings.knownSenders.contains(senderEmail) ||
+            (!settings.knownSenderHashes.isEmpty && settings.knownSenderHashes.contains(MailKitDropBox.hashEmail(senderEmail))) {
             return "Known correspondent"
         }
 

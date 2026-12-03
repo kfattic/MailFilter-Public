@@ -93,7 +93,7 @@ struct MailFilter150Tests {
         let loaded = try #require(MailKitDropBox.readConfig(from: container))
         #expect(loaded.settings.dryRun == false)
         #expect(loaded.settings.includeMessageBody == true)
-        #expect(loaded.resolvedSettings().knownSenders == ["friend@example.com"])
+        #expect(loaded.resolvedSettings().knownSenderHashes == [MailKitDropBox.hashEmail("friend@example.com")])
     }
 
     @Test("AccountMatcher.isNativeJunkFolder detects Junk, Junk Email, Spam only")
@@ -256,5 +256,107 @@ struct MailFilter150Tests {
 
         let withoutNote = PromptBuilder.buildInstructions(rules: FilterRule.defaults, trainedExamples: [], forSender: "newsletters@email.localnews.example", senderNote: nil)
         #expect(withoutNote.contains("bulk/newsletter subdomains"))
+    }
+
+    @MainActor
+    @Test("N1: Filter click in Auto-Move mode moves the message")
+    func filterClickMoves() async throws {
+        let bridge = RecordingBridge150()
+        let engine = Engine(store: FilterStore(baseDirectory: tempDir150("mf-n1")), mailBridge: bridge, classifier: RecordingClassifier150())
+        engine.dryRun = false
+        engine.decisions = [
+            FilterDecision(
+                messageID: "f1", accountName: "Personal", accountTag: "Personal",
+                senderName: "Promo", senderEmail: "promo@shop.example", subject: "Sale",
+                receivedAt: Date(), status: .kept, matchedRule: nil, reason: "Direct",
+                confidence: 90, destinationFolder: "Junk"
+            )
+        ]
+        await engine.filterNow(engine.decisions[0])
+        #expect(engine.autoRetryCandidates().count == 1)
+        #expect(engine.pendingFlaggedDecisions().count == 1)
+        try await Task.sleep(for: .seconds(2.2))
+        #expect(engine.decisions[0].status == .moved)
+    }
+
+    @Test("N3: saveSync runs after saveAsync and preserves newest state")
+    func saveSyncOrdering() throws {
+        let store = FilterStore(baseDirectory: tempDir150("mf-n3"))
+        let oldState = PersistedState(settings: FilterSettings(dryRun: true), decisions: [], seenMessageIDs: ["old"], lastScanDate: nil)
+        let newState = PersistedState(settings: FilterSettings(dryRun: false), decisions: [], seenMessageIDs: ["new"], lastScanDate: nil)
+        store.saveAsync(oldState)
+        store.saveSync(newState)
+        #expect(store.load().seenMessageIDs == ["new"])
+        #expect(store.load().settings.dryRun == false)
+    }
+
+    @MainActor
+    @Test("N4: Clearing queued AI rows does not lower AI Insights agreement percent")
+    func clearQueuePreservesAgreement() {
+        let engine = Engine(store: FilterStore(baseDirectory: tempDir150("mf-n4")), mailBridge: RecordingBridge150(), classifier: RecordingClassifier150())
+        engine.decisions = [
+            FilterDecision(
+                messageID: "q1", accountName: "Personal", accountTag: "Personal",
+                senderName: "Promo", senderEmail: "p@shop.example", subject: "Sale",
+                receivedAt: Date(), status: .wouldMove, matchedRule: "Promos", reason: "Promo",
+                confidence: 90, destinationFolder: "Junk", engineUsed: "Apple Intelligence"
+            )
+        ]
+        #expect(engine.aiAgreementPercent == 100)
+        engine.clearPendingQueue()
+        #expect(engine.aiAgreementPercent == 100)
+    }
+
+    @Test("E1: Heartbeat freshness and clearHeartbeat")
+    func heartbeatFreshness() {
+        let container = tempDir150("mf-hb")
+        let now = Date()
+        #expect(MailKitDropBox.isAppAlive(now: now, in: container) == false)
+        #expect(MailKitDropBox.writeHeartbeat(now: now, to: container))
+        #expect(MailKitDropBox.isAppAlive(now: now.addingTimeInterval(60), in: container) == true)
+        #expect(MailKitDropBox.isAppAlive(now: now.addingTimeInterval(3600), in: container) == false)
+        MailKitDropBox.clearHeartbeat(in: container)
+        #expect(MailKitDropBox.isAppAlive(now: now, in: container) == false)
+    }
+
+    @Test("E2: Config hashes contacts (no @ in JSON), bypasses hashed sender, and drains stale events >24h")
+    func hashedContactsAndStaleDrain() throws {
+        let container = tempDir150("mf-e2")
+        let email = "friend@example.com"
+        let hash = MailKitDropBox.hashEmail(email)
+        let cfg = ExtensionConfig(settings: FilterSettings(), knownSenderHashes: [hash])
+        #expect(MailKitDropBox.writeConfig(cfg, to: container))
+
+        let cfgURL = try #require(MailKitDropBox.configURL(in: container))
+        let rawCfg = try String(contentsOf: cfgURL, encoding: .utf8)
+        #expect(!rawCfg.contains("@"))
+
+        let loaded = try #require(MailKitDropBox.readConfig(from: container))
+        let resolved = loaded.resolvedSettings()
+        let msg = IncomingMessage(
+            messageID: "e2-1", accountName: "Personal", senderRaw: email,
+            senderName: "Friend", senderEmail: email, subject: "Hi",
+            snippet: "", receivedAt: Date(), wasRepliedTo: false
+        )
+        #expect(PromptBuilder.shouldBypass(message: msg, settings: resolved) == "Known correspondent")
+
+        let eventsDir = container.appendingPathComponent("events", isDirectory: true)
+        #expect(MailKitDropBox.writeEvent(MailKitIncomingEvent(
+            messageID: "stale-1", senderRaw: email, subject: "Old", recipientEmails: [], receivedAt: Date()
+        ), to: eventsDir))
+        let drainedOld = MailKitDropBox.drainEvents(from: eventsDir, maxAge: 60, now: Date().addingTimeInterval(3600))
+        #expect(drainedOld.isEmpty)
+    }
+
+    @Test("E5: RFC822Snippet handles 10 MB attachment by capping decoded head")
+    func rfc822LargeAttachmentCap() {
+        let header = "Content-Type: multipart/mixed; boundary=\"mix1\"\r\n\r\n--mix1\r\nContent-Type: text/plain\r\n\r\nImportant short email body.\r\n--mix1\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        let bigPad = String(repeating: "A", count: 10 * 1024 * 1024)
+        let raw = Data((header + bigPad + "\r\n--mix1--\r\n").utf8)
+        let t0 = ContinuousClock.now
+        let out = RFC822Snippet.extract(from: raw)
+        let elapsed = ContinuousClock.now - t0
+        #expect(out == "Important short email body.")
+        #expect(elapsed < .milliseconds(500))
     }
 }

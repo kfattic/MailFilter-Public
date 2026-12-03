@@ -82,6 +82,20 @@ public final class FilterStore: Sendable {
         }
     }
 
+    public func saveSync(_ state: PersistedState) {
+        Self.saveQueue.sync {
+            do {
+                try self.save(state)
+            } catch {
+                self.appendLog("ERROR save state: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func flushLogs() {
+        Self.logQueue.sync {}
+    }
+
     public func appendLog(_ line: String) {
         let stamp = Self.timestampFormatter.string(from: Date())
         guard let data = "\(stamp)  \(line)\n".data(using: .utf8) else { return }

@@ -14,7 +14,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         Engine.shared.flushStateSync()
+        Engine.shared.clearExtensionHeartbeat()
         appRun?.finish("quit")
+        FilterStore().flushLogs()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

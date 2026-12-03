@@ -188,6 +188,10 @@ public struct FilterDecision: Codable, Equatable, Identifiable, Sendable {
         return r.contains("by you") || r.hasPrefix("restored to inbox") || r.hasPrefix("kept & allowed")
     }
 
+    public var isUserFiltered: Bool {
+        userOverride == true && status == .wouldMove
+    }
+
     public var isActivelyQueued: Bool {
         (status == .wouldMove || status == .error) && notFoundInInbox != true
     }
@@ -303,8 +307,9 @@ public struct FilterSettings: Codable, Equatable, Sendable {
     public var nuancedDomains: [String]
     public var trainedExamples: [TrainedExample]
     public var senderNotes: [SenderNote]
-    /// Memory-only known correspondents (Contacts); intentionally excluded from CodingKeys.
+    /// Memory-only known correspondents (Contacts); shared with MailKit extension as SHA-256 hashes via config.json.
     public var knownSenders: Set<String> = []
+    public var knownSenderHashes: Set<String> = []
 
     public init(
         dryRun: Bool = true,
@@ -323,7 +328,8 @@ public struct FilterSettings: Codable, Equatable, Sendable {
         nuancedDomains: [String] = [],
         trainedExamples: [TrainedExample] = [],
         senderNotes: [SenderNote] = [],
-        knownSenders: Set<String> = []
+        knownSenders: Set<String> = [],
+        knownSenderHashes: Set<String> = []
     ) {
         self.dryRun = dryRun
         self.paused = paused
@@ -342,6 +348,7 @@ public struct FilterSettings: Codable, Equatable, Sendable {
         self.trainedExamples = trainedExamples
         self.senderNotes = senderNotes
         self.knownSenders = knownSenders
+        self.knownSenderHashes = knownSenderHashes
     }
 
     enum CodingKeys: String, CodingKey {
@@ -369,6 +376,7 @@ public struct FilterSettings: Codable, Equatable, Sendable {
         trainedExamples = ((try? c.decodeIfPresent([Lossy<TrainedExample>].self, forKey: .trainedExamples)) ?? []).compactMap(\.value)
         senderNotes = ((try? c.decodeIfPresent([Lossy<SenderNote>].self, forKey: .senderNotes)) ?? []).compactMap(\.value)
         knownSenders = []
+        knownSenderHashes = []
     }
 }
 

@@ -9,6 +9,9 @@ final class MailFilterExtension: NSObject, MEExtension {
 }
 
 final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
+    private static let bodyRequestLock = NSLock()
+    private static var askedForBody: Set<String> = []
+
     var requiredHeaders: [String] {
         ["message-id"]
     }
@@ -58,7 +61,12 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
             return
         }
 
+        let appAlive = MailKitDropBox.isAppAlive()
         var settings = config.resolvedSettings()
+        if !appAlive {
+            // Classify + report only when main app is quit/inactive; never move autonomously.
+            settings.dryRun = true
+        }
         // Sandboxed .appex has no network entitlement for localhost Ollama; fall back to main app if needed.
         settings.ollamaFallbackEnabled = false
 
@@ -189,10 +197,21 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
             }
         }
 
-        // 3. Body check via native invokeAgainWithBody (0 AppleScript).
+        // 3. Body check via native invokeAgainWithBody (ask at most once per message; 0 AppleScript).
         let needsBody = settings.includeMessageBody || usedNuanced
         if needsBody && message.rawData == nil {
-            completionHandler(.invokeAgainWithBody)
+            if Self.recordBodyRequestIfFirst(normalizedID) {
+                completionHandler(.invokeAgainWithBody)
+                return
+            }
+            postToMainApp(MailKitIncomingEvent(
+                messageID: msg.messageID,
+                senderRaw: senderRaw,
+                subject: subject,
+                recipientEmails: recipientEmails,
+                receivedAt: receivedAt
+            ))
+            completionHandler(nil)
             return
         }
         if let rawData = message.rawData {
@@ -228,7 +247,6 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                         subject: subject,
                         recipientEmails: recipientEmails,
                         receivedAt: receivedAt,
-                        snippet: msg.snippet,
                         precomputedDecision: decision
                     ))
                     completionHandler(.action(.moveToJunk))
@@ -257,7 +275,6 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                         subject: subject,
                         recipientEmails: recipientEmails,
                         receivedAt: receivedAt,
-                        snippet: msg.snippet,
                         precomputedDecision: decision
                     ))
                     completionHandler(nil)
@@ -286,7 +303,6 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                         subject: subject,
                         recipientEmails: recipientEmails,
                         receivedAt: receivedAt,
-                        snippet: msg.snippet,
                         precomputedDecision: decision
                     ))
                     completionHandler(nil)
@@ -315,6 +331,16 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                 completionHandler(nil)
             }
         }
+    }
+
+    private static func recordBodyRequestIfFirst(_ messageID: String) -> Bool {
+        guard !messageID.isEmpty else { return false }
+        bodyRequestLock.lock()
+        defer { bodyRequestLock.unlock() }
+        if askedForBody.count > 500 {
+            askedForBody.removeAll(keepingCapacity: true)
+        }
+        return askedForBody.insert(messageID).inserted
     }
 
     private func postToMainApp(_ event: MailKitIncomingEvent) {

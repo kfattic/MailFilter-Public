@@ -141,7 +141,7 @@ struct RulesAccountsView: View {
                         .font(.system(size: fontSize, weight: .medium))
 
                         if engine.knownSendersCount > 0 {
-                            Text("Protecting \(engine.knownSendersCount) contacts & recent recipients")
+                            Text("Protecting \(engine.knownSendersCount) addresses from Contacts")
                                 .font(.system(size: fontSize - 2.5))
                                 .foregroundStyle(Color.green)
                                 .padding(.leading, 22)

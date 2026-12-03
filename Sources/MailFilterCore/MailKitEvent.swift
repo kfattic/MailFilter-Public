@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum AccountMatcher {
@@ -30,18 +31,45 @@ public enum AccountMatcher {
 
 public struct ExtensionConfig: Codable, Sendable, Equatable {
     public var settings: FilterSettings
-    public var knownSenders: [String]
+    public var knownSenderHashes: [String]
+    public var knownSenders: [String]?
     public var updatedAt: Date
 
-    public init(settings: FilterSettings, knownSenders: [String], updatedAt: Date = Date()) {
+    public init(
+        settings: FilterSettings,
+        knownSenderHashes: [String] = [],
+        knownSenders: [String]? = nil,
+        updatedAt: Date = Date()
+    ) {
         self.settings = settings
+        self.knownSenderHashes = knownSenderHashes
         self.knownSenders = knownSenders
         self.updatedAt = updatedAt
     }
 
+    enum CodingKeys: String, CodingKey {
+        case settings, knownSenderHashes, knownSenders, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        settings = try c.decode(FilterSettings.self, forKey: .settings)
+        knownSenderHashes = (try? c.decodeIfPresent([String].self, forKey: .knownSenderHashes)) ?? []
+        knownSenders = try? c.decodeIfPresent([String].self, forKey: .knownSenders)
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
+    }
+
     public func resolvedSettings() -> FilterSettings {
         var copy = settings
-        copy.knownSenders = Set(knownSenders)
+        var hashes = Set(knownSenderHashes)
+        if let legacy = knownSenders {
+            for addr in legacy {
+                let h = MailKitDropBox.hashEmail(addr)
+                if !h.isEmpty { hashes.insert(h) }
+            }
+        }
+        copy.knownSenderHashes = hashes
+        copy.knownSenders = []
         return copy
     }
 }
@@ -62,8 +90,49 @@ public enum MailKitDropBox {
         containerFolder?.appendingPathComponent("events", isDirectory: true)
     }
 
+    public static func hashEmail(_ email: String) -> String {
+        let clean = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return "" }
+        let digest = SHA256.hash(data: Data(clean.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     public static func configURL(in container: URL? = nil) -> URL? {
         (container ?? containerFolder)?.appendingPathComponent("config.json")
+    }
+
+    public static func heartbeatURL(in container: URL? = nil) -> URL? {
+        (container ?? containerFolder)?.appendingPathComponent("heartbeat")
+    }
+
+    @discardableResult
+    public static func writeHeartbeat(now: Date = Date(), to container: URL? = nil) -> Bool {
+        guard let url = heartbeatURL(in: container) else { return false }
+        let stamp = ISO8601DateFormatter().string(from: now)
+        guard let data = stamp.data(using: .utf8) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public static func clearHeartbeat(in container: URL? = nil) {
+        guard let url = heartbeatURL(in: container) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    public static func isAppAlive(maxAge: TimeInterval = 15 * 60, now: Date = Date(), in container: URL? = nil) -> Bool {
+        guard let url = heartbeatURL(in: container),
+              let data = try? Data(contentsOf: url),
+              let stamp = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let date = ISO8601DateFormatter().date(from: stamp) else {
+            return false
+        }
+        return now.timeIntervalSince(date) <= maxAge
     }
 
     @discardableResult
@@ -110,11 +179,11 @@ public enum MailKitDropBox {
         }
     }
 
-    public static func drainEvents(from directory: URL? = nil) -> [MailKitIncomingEvent] {
+    public static func drainEvents(from directory: URL? = nil, maxAge: TimeInterval = 24 * 3600, now: Date = Date()) -> [MailKitIncomingEvent] {
         guard let dir = directory ?? folder,
               let files = try? FileManager.default.contentsOfDirectory(
                   at: dir,
-                  includingPropertiesForKeys: nil,
+                  includingPropertiesForKeys: [.contentModificationDateKey],
                   options: [.skipsHiddenFiles]
               ) else {
             return []
@@ -123,6 +192,10 @@ public enum MailKitDropBox {
         var events: [MailKitIncomingEvent] = []
         for file in files where file.pathExtension == "json" {
             defer { try? FileManager.default.removeItem(at: file) }
+            if let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               now.timeIntervalSince(mtime) > maxAge {
+                continue
+            }
             guard let data = try? Data(contentsOf: file),
                   let json = String(data: data, encoding: .utf8),
                   let event = MailKitIncomingEvent.decode(from: json) else {
