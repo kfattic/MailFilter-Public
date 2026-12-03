@@ -10,6 +10,7 @@ struct RulesAccountsView: View {
     @State private var newRuleDetails = ""
     @State private var newAllowText = ""
     @State private var newNuancedDomainText = ""
+    @AppStorage("restartMailAfterUpdate") private var restartMailAfterUpdate: Bool = true
     @Environment(\.uiFontSize) private var fontSize
 
     var body: some View {
@@ -128,6 +129,12 @@ struct RulesAccountsView: View {
                                 get: { engine.dryRun },
                                 set: { engine.setDryRun($0) }
                             )
+                        )
+                        .font(.system(size: fontSize, weight: .medium))
+
+                        Toggle(
+                            "Restart Apple Mail after MailFilter updates (reloads Mail extension)",
+                            isOn: $restartMailAfterUpdate
                         )
                         .font(.system(size: fontSize, weight: .medium))
 

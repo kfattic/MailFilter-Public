@@ -116,7 +116,8 @@ public struct AIClassifier: Classifying, Sendable {
         rules: [FilterRule],
         engine: String,
         latencyMs: Int = 0,
-        traceNote: String = ""
+        traceNote: String = "",
+        hasCustomNote: Bool = false
     ) -> ClassificationResult {
         let conf = min(100, max(50, confidence))
         let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -131,7 +132,7 @@ public struct AIClassifier: Classifying, Sendable {
                 traceNote: traceNote
             )
         }
-        guard let rule = resolveRule(matchedRule, in: rules) else {
+        guard let rule = resolveRule(matchedRule, in: rules) ?? (hasCustomNote ? "Custom User Note" : nil) else {
             return ClassificationResult(
                 shouldFilter: false,
                 matchedRule: nil,
@@ -202,6 +203,20 @@ public struct AIClassifier: Classifying, Sendable {
         }
 
         let activeNote = PromptBuilder.matchingSenderNote(for: message.senderEmail, in: settings.senderNotes)
+        if let activeNote, let maxDays = PromptBuilder.extractRetentionDays(activeNote.note) {
+            let ageDays = max(0, Int(Date().timeIntervalSince(message.receivedAt) / 86400))
+            if ageDays > maxDays {
+                return ClassificationResult(
+                    shouldFilter: true,
+                    matchedRule: "Custom User Note",
+                    reason: "Older than \(maxDays)-day Smart Note limit (\(ageDays) days old)",
+                    confidence: 95,
+                    engineUsed: "AI + Note",
+                    latencyMs: 0,
+                    traceNote: "Smart Note retention limit: \(maxDays)d"
+                )
+            }
+        }
         let isNuanced = PromptBuilder.isNuancedSender(message.senderEmail, settings: settings)
         if isNuanced && message.snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return ClassificationResult(
@@ -248,7 +263,8 @@ public struct AIClassifier: Classifying, Sendable {
                     rules: settings.rules,
                     engine: engineTag,
                     latencyMs: Self.elapsedMs(since: startTime),
-                    traceNote: traceNote
+                    traceNote: traceNote,
+                    hasCustomNote: activeNote != nil
                 )
             } catch let error as LanguageModelSession.GenerationError {
                 switch error {
@@ -281,7 +297,8 @@ public struct AIClassifier: Classifying, Sendable {
                             rules: settings.rules,
                             engine: engineTag,
                             latencyMs: Self.elapsedMs(since: startTime),
-                            traceNote: traceNote.isEmpty ? "Retried with slim prompt" : traceNote
+                            traceNote: traceNote.isEmpty ? "Retried with slim prompt" : traceNote,
+                            hasCustomNote: activeNote != nil
                         )
                     }
                     return Self.kept("Kept (prompt too long for on-device model)", latencyMs: Self.elapsedMs(since: startTime))

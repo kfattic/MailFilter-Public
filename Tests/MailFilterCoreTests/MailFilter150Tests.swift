@@ -258,6 +258,43 @@ struct MailFilter150Tests {
         #expect(withoutNote.contains("bulk/newsletter subdomains"))
     }
 
+    @Test("Received date/age and retention Smart Note helpers work")
+    func smartNoteDateAgeHelpers() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let sevenMinAgo = now.addingTimeInterval(-7 * 60)
+        let eighteenDaysAgo = now.addingTimeInterval(-18 * 86400)
+
+        #expect(PromptBuilder.formatReceivedAge(sevenMinAgo, now: now).contains("7 minutes ago"))
+        #expect(PromptBuilder.formatReceivedAge(eighteenDaysAgo, now: now).contains("18 days ago"))
+
+        let msg = IncomingMessage(
+            messageID: "m1",
+            accountName: "Personal",
+            senderRaw: "Campus Paper <paper@news.example>",
+            senderName: "Campus Paper",
+            senderEmail: "paper@news.example",
+            subject: "Campus Update",
+            snippet: "Story text",
+            receivedAt: eighteenDaysAgo,
+            wasRepliedTo: false
+        )
+        let prompt = PromptBuilder.buildUserPrompt(message: msg, now: now)
+        #expect(prompt.contains("Received: "))
+        #expect(prompt.contains("18 days ago"))
+
+        #expect(PromptBuilder.mentionsRetentionAge("I always want emails within the past week or two and older moved to Junk."))
+        #expect(!PromptBuilder.mentionsRetentionAge("Keep all receipts from this vendor."))
+        #expect(PromptBuilder.extractRetentionDays("I always want emails within the past week or two and older moved to Junk.") == 14)
+        #expect(PromptBuilder.extractRetentionDays("Keep for 7 days") == 7)
+        #expect(PromptBuilder.extractRetentionDays("Keep emails from the past month, older to Junk") == 30)
+        #expect(PromptBuilder.extractRetentionDays("Keep all receipts from this vendor.") == nil)
+
+        let note = SenderNote(sender: "paper@news.example", displayName: "Campus Paper", note: "Keep within the past week or two")
+        let instr = PromptBuilder.buildInstructions(rules: FilterRule.defaults, trainedExamples: [], forSender: "paper@news.example", nuancedDomains: ["news.example"], senderNote: note)
+        #expect(instr.contains("Received age"))
+        #expect(!instr.contains("Special rule for Nuanced Domain senders"))
+    }
+
     @MainActor
     @Test("N1: Filter click in Auto-Move mode moves the message")
     func filterClickMoves() async throws {

@@ -32,8 +32,40 @@ final class Updates: NSObject, SPUUpdaterDelegate {
         }
         controller = c
         installContinuousCheckObservers()
+        restartMailIfPendingAfterUpdate()
         if u.canCheckForUpdates && !u.sessionInProgress {
             u.checkForUpdatesInBackground()
+        }
+    }
+
+    nonisolated private static var shouldRestartMailAfterUpdate: Bool {
+        UserDefaults.standard.object(forKey: "restartMailAfterUpdate") as? Bool ?? true
+    }
+
+    private func restartMailIfPendingAfterUpdate() {
+        let pendingKey = "pendingMailRestartAfterUpdate"
+        guard UserDefaults.standard.bool(forKey: pendingKey) else { return }
+        UserDefaults.standard.removeObject(forKey: pendingKey)
+        guard Self.shouldRestartMailAfterUpdate else { return }
+
+        Task { @MainActor in
+            guard let mailApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail").first else {
+                return
+            }
+            mailApp.terminate()
+            for _ in 0..<16 {
+                if mailApp.isTerminated { break }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard mailApp.isTerminated else {
+                FilterStore().appendLog("WARN  Apple Mail did not quit in time after update")
+                return
+            }
+            let mailURL = URL(fileURLWithPath: "/System/Applications/Mail.app")
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            _ = try? await NSWorkspace.shared.openApplication(at: mailURL, configuration: config)
+            FilterStore().appendLog("UPDATE restarted Apple Mail to reload MailKit extension")
         }
     }
 
@@ -89,6 +121,10 @@ final class Updates: NSObject, SPUUpdaterDelegate {
     }
 
     nonisolated func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        if Self.shouldRestartMailAfterUpdate,
+           NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail").first != nil {
+            UserDefaults.standard.set(true, forKey: "pendingMailRestartAfterUpdate")
+        }
         beginElevationIfNeeded(version: item.displayVersionString)
         waitForElevation(timeout: 60)
         Self.flushOnMain()

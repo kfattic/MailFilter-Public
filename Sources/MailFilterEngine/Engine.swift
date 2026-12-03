@@ -111,6 +111,7 @@ public final class Engine {
 
     public var lastMailKitTriggerDate: Date?
     public var mailKitTriggerCount: Int = 0
+    private var lastAgeSweepDate: Date?
     public var launchAtLogin: Bool = false
     public var launchAtLoginNeedsApproval: Bool = false
     public var launchAtLoginStatusText: String = ""
@@ -635,6 +636,7 @@ public final class Engine {
         }
 
         lastScanDate = Date()
+        await sweepAgedSmartNoteDecisions()
         persistState()
 
         if hadAccountError && newlyScored == 0 {
@@ -776,6 +778,9 @@ public final class Engine {
             persistState()
             statusLine = "Saved Smart Note for \(decision.senderName)"
             store.appendLog("NOTE  [\(decision.accountTag)] \(decision.logRef) saved")
+            if !cleanedNote.isEmpty {
+                await reevaluateDecisionWithSmartNote(id: decision.id)
+            }
         case .alwaysKeep:
             senderNotes.removeAll { $0.sender.caseInsensitiveCompare(key) == .orderedSame }
             alwaysFilterSenders.removeAll { $0.caseInsensitiveCompare(key) == .orderedSame }
@@ -1594,7 +1599,9 @@ public final class Engine {
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
-                let configured = self.pollIntervalSeconds > 0 ? max(15, self.pollIntervalSeconds) : 900
+                let configured = self.pollIntervalSeconds > 0
+                    ? max(15, self.pollIntervalSeconds)
+                    : (self.mailKitTriggerCount > 0 ? 900 : 120)
                 let mailKitFresh = self.lastMailKitTriggerDate.map { Date().timeIntervalSince($0) < 30 * 60 } ?? false
                 let sleepDuration = mailKitFresh ? max(configured, 600) : configured
                 try? await Task.sleep(for: .seconds(sleepDuration))
@@ -1643,6 +1650,152 @@ public final class Engine {
                     await self.processPendingRestores()
                 }
             }
+        }
+    }
+
+    private func reevaluateDecisionWithSmartNote(id: UUID) async {
+        guard let idx = decisions.firstIndex(where: { $0.id == id }) else { return }
+        let current = decisions[idx]
+        let msg = IncomingMessage(
+            messageID: current.messageID,
+            accountName: current.accountName,
+            senderRaw: current.senderName.isEmpty ? current.senderEmail : "\(current.senderName) <\(current.senderEmail)>",
+            senderName: current.senderName,
+            senderEmail: current.senderEmail,
+            subject: current.subject,
+            snippet: "",
+            receivedAt: current.receivedAt,
+            wasRepliedTo: false
+        )
+        let settingsSnapshot = currentSettings()
+        do {
+            let result = try await classifier.classify(message: msg, settings: settingsSnapshot)
+            guard let refreshedIdx = decisions.firstIndex(where: { $0.id == id }) else { return }
+            var updated = decisions[refreshedIdx]
+            updated.matchedRule = result.matchedRule
+            updated.reason = result.reason
+            updated.confidence = result.confidence
+            updated.latencyMs = result.latencyMs
+            updated.engineUsed = result.engineUsed
+            updated.usedNuancedContext = true
+
+            if !result.shouldFilter && (updated.status == .moved || updated.status == .wouldMove) {
+                let wasMoved = (updated.status == .moved)
+                updated.status = wasMoved ? .undone : .kept
+                updated.autoMoveAttempts = nil
+                updated.autoMoveFirstTry = nil
+                updated.notFoundInInbox = nil
+                if wasMoved {
+                    if mailBridge.isMailRunning() {
+                        do {
+                            try await mailBridge.moveMessage(
+                                messageID: updated.messageID,
+                                accountName: updated.accountName,
+                                fromMailbox: updated.destinationFolder,
+                                toMailbox: "INBOX",
+                                scanWindow: 150,
+                                timeoutSeconds: 25
+                            )
+                            updated.restoreAttempts = nil
+                            updated.restoreFirstTry = nil
+                            updated.decisionNote = "Re-checked with your Smart Note — restored to Inbox"
+                            statusLine = "Restored \(updated.senderName) per Smart Note"
+                            store.appendLog("NOTE  [\(updated.accountTag)] \(updated.logRef) re-checked -> restored")
+                        } catch {
+                            updated.restoreAttempts = 1
+                            updated.restoreFirstTry = Date()
+                            updated.decisionNote = "Re-checked with your Smart Note — queued to restore to Inbox"
+                            statusLine = "Queued restore for \(updated.senderName) per Smart Note"
+                            store.appendLog("NOTE  [\(updated.accountTag)] \(updated.logRef) re-checked -> restore queued: \(error.localizedDescription)")
+                        }
+                    } else {
+                        updated.restoreAttempts = 1
+                        updated.restoreFirstTry = Date()
+                        updated.decisionNote = "Re-checked with your Smart Note — queued to restore when Mail opens"
+                        statusLine = "Queued restore for \(updated.senderName) per Smart Note"
+                    }
+                } else {
+                    updated.decisionNote = "Re-checked with your Smart Note — kept in Inbox"
+                    statusLine = "Kept \(updated.senderName) per Smart Note"
+                }
+            } else if result.shouldFilter && updated.status == .kept {
+                updated.status = .wouldMove
+                updated.notFoundInInbox = nil
+                updated.decisionNote = "Re-checked with your Smart Note — queued to filter"
+                if !dryRun {
+                    updated.autoMoveAttempts = 1
+                    updated.autoMoveFirstTry = Date()
+                    scheduleQueuedMoveFlush(delaySeconds: 1.5)
+                }
+                statusLine = "Queued \(updated.senderName) per Smart Note"
+                store.appendLog("NOTE  [\(updated.accountTag)] \(updated.logRef) re-checked -> queued")
+            } else {
+                updated.decisionNote = "Re-checked with your Smart Note: \(result.reason) (\(result.confidence)%)"
+            }
+
+            decisions[refreshedIdx] = updated
+            persistState()
+        } catch {
+            store.appendLog("WARN  Smart Note re-check failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func sweepAgedSmartNoteDecisions() async {
+        guard !dryRun else { return }
+        let now = Date()
+        if let lastSweep = lastAgeSweepDate, now.timeIntervalSince(lastSweep) < 12 * 3600 {
+            return
+        }
+        lastAgeSweepDate = now
+
+        let retentionNotes = senderNotes.filter { PromptBuilder.mentionsRetentionAge($0.note) }
+        guard !retentionNotes.isEmpty else { return }
+
+        let sevenDays: TimeInterval = 7 * 86400
+        let candidates = decisions.filter { d in
+            d.status == .kept
+                && now.timeIntervalSince(d.receivedAt) >= sevenDays
+                && PromptBuilder.matchingSenderNote(for: d.senderEmail, in: retentionNotes) != nil
+        }.prefix(10)
+        guard !candidates.isEmpty else { return }
+
+        let settingsSnapshot = currentSettings()
+        var queuedAny = false
+        for candidate in candidates {
+            let msg = IncomingMessage(
+                messageID: candidate.messageID,
+                accountName: candidate.accountName,
+                senderRaw: candidate.senderName.isEmpty ? candidate.senderEmail : "\(candidate.senderName) <\(candidate.senderEmail)>",
+                senderName: candidate.senderName,
+                senderEmail: candidate.senderEmail,
+                subject: candidate.subject,
+                snippet: "",
+                receivedAt: candidate.receivedAt,
+                wasRepliedTo: false
+            )
+            do {
+                let result = try await classifier.classify(message: msg, settings: settingsSnapshot)
+                if result.shouldFilter, let idx = decisions.firstIndex(where: { $0.id == candidate.id }) {
+                    decisions[idx].status = .wouldMove
+                    decisions[idx].matchedRule = result.matchedRule
+                    decisions[idx].reason = result.reason
+                    decisions[idx].confidence = result.confidence
+                    decisions[idx].latencyMs = result.latencyMs
+                    decisions[idx].engineUsed = result.engineUsed
+                    decisions[idx].notFoundInInbox = nil
+                    decisions[idx].autoMoveAttempts = 1
+                    decisions[idx].autoMoveFirstTry = now
+                    decisions[idx].decisionNote = "Aged out per Smart Note"
+                    queuedAny = true
+                    store.appendLog("AGE   [\(candidate.accountTag)] \(candidate.logRef) aged out per Smart Note")
+                }
+            } catch {
+                continue
+            }
+        }
+        if queuedAny {
+            persistState()
+            scheduleQueuedMoveFlush(delaySeconds: 1.5)
         }
     }
 }
