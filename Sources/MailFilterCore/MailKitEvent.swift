@@ -217,6 +217,7 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
     public var receivedAt: Date
     public var snippet: String?
     public var precomputedDecision: FilterDecision?
+    public var unsubscribeInfo: UnsubscribeInfo?
 
     public init(
         messageID: String,
@@ -225,7 +226,8 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
         recipientEmails: [String],
         receivedAt: Date,
         snippet: String? = nil,
-        precomputedDecision: FilterDecision? = nil
+        precomputedDecision: FilterDecision? = nil,
+        unsubscribeInfo: UnsubscribeInfo? = nil
     ) {
         self.messageID = Self.normalizeMessageID(messageID)
         self.senderRaw = senderRaw
@@ -234,6 +236,7 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
         self.receivedAt = receivedAt
         self.snippet = snippet
         self.precomputedDecision = precomputedDecision
+        self.unsubscribeInfo = unsubscribeInfo
     }
 
     public static func normalizeMessageID(_ raw: String) -> String {

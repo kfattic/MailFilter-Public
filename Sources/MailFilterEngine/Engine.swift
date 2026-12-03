@@ -114,6 +114,10 @@ public final class Engine {
     private var lastAgeSweepDate: Date?
     public var onKeptNotification: ((FilterDecision) -> Void)?
     public var excludedContactEmails: [String] = []
+    public var subscriptions: [SubscriptionRecord] = []
+    public var activeSubscriptionsCount: Int {
+        subscriptions.filter { $0.status == .active || $0.status == .returnedAfterFirstTry }.count
+    }
     public var launchAtLogin: Bool = false
     public var launchAtLoginNeedsApproval: Bool = false
     public var launchAtLoginStatusText: String = ""
@@ -360,6 +364,7 @@ public final class Engine {
         trainedExamples = state.settings.trainedExamples
         senderNotes = state.settings.senderNotes
         excludedContactEmails = state.settings.excludedContactEmails
+        subscriptions = state.settings.subscriptions
         decisions = Array(state.decisions.prefix(2000)).map { item in
             guard item.status == .error else { return item }
             var copy = item
@@ -1258,6 +1263,7 @@ public final class Engine {
             defer { release(event.messageID) }
 
             upsertDecision(pre)
+            recordSubscriptionIfPresent(event: event, decision: pre)
             markSeen(pre.messageID)
             schedulePersistState()
             if pre.status == .moved {
@@ -1314,6 +1320,7 @@ public final class Engine {
             return
         }
         upsertDecision(decision)
+        recordSubscriptionIfPresent(event: event, decision: decision)
         markSeen(msg.messageID)
         schedulePersistState()
 
@@ -1434,6 +1441,7 @@ public final class Engine {
             trainedExamples: trainedExamples,
             senderNotes: senderNotes,
             excludedContactEmails: excludedContactEmails,
+            subscriptions: subscriptions,
             knownSenders: cachedKnownSenders
         )
     }
@@ -1835,5 +1843,80 @@ public final class Engine {
             persistState()
             scheduleQueuedMoveFlush(delaySeconds: 1.5)
         }
+    }
+
+    private func recordSubscriptionIfPresent(event: MailKitIncomingEvent, decision: FilterDecision) {
+        guard let unsub = event.unsubscribeInfo else { return }
+        let email = decision.senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !email.isEmpty else { return }
+        let wasFiltered = decision.status.isFilteredOrWouldMove
+
+        if let idx = subscriptions.firstIndex(where: { $0.senderEmail.caseInsensitiveCompare(email) == .orderedSame }) {
+            var rec = subscriptions[idx]
+            rec.senderName = decision.senderName.isEmpty ? rec.senderName : decision.senderName
+            rec.accountTag = decision.accountTag
+            rec.unsubscribe = unsub
+            rec.seenCount += 1
+            if wasFiltered { rec.filteredCount += 1 }
+            rec.lastSeenAt = max(rec.lastSeenAt, event.receivedAt)
+
+            if rec.status == .unsubscribed,
+               let lastUnsub = rec.lastUnsubscribedAt,
+               event.receivedAt.timeIntervalSince(lastUnsub) >= 24 * 3600 {
+                rec.emailsAfterUnsubscribe += 1
+                if rec.unsubscribeAttempts <= 1 {
+                    rec.status = .returnedAfterFirstTry
+                } else {
+                    rec.status = .ignoresUnsubscribe
+                    alwaysAllow.removeAll { $0.caseInsensitiveCompare(email) == .orderedSame }
+                    if !alwaysFilterSenders.contains(where: { $0.caseInsensitiveCompare(email) == .orderedSame }) {
+                        alwaysFilterSenders.append(email)
+                    }
+                    store.appendLog("UNSUB [\(decision.accountTag)] \(email) ignored 2nd unsubscribe -> auto-filtered")
+                }
+            }
+            subscriptions[idx] = rec
+        } else {
+            subscriptions.insert(
+                SubscriptionRecord(
+                    senderEmail: email,
+                    senderName: decision.senderName.isEmpty ? email : decision.senderName,
+                    accountTag: decision.accountTag,
+                    unsubscribe: unsub,
+                    seenCount: 1,
+                    filteredCount: wasFiltered ? 1 : 0,
+                    lastSeenAt: event.receivedAt
+                ),
+                at: 0
+            )
+            if subscriptions.count > 500 {
+                subscriptions = Array(subscriptions.prefix(500))
+            }
+        }
+        schedulePersistState()
+    }
+
+    @discardableResult
+    public func unsubscribeSender(_ senderEmail: String) async -> URL? {
+        let clean = senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let idx = subscriptions.firstIndex(where: { $0.senderEmail.caseInsensitiveCompare(clean) == .orderedSame }) else {
+            return nil
+        }
+        let info = subscriptions[idx].unsubscribe
+        let result = await UnsubscribeSupport.performUnsubscribe(info)
+
+        subscriptions[idx].unsubscribeAttempts += 1
+        subscriptions[idx].lastUnsubscribedAt = Date()
+        subscriptions[idx].status = .unsubscribed
+        let attempts = subscriptions[idx].unsubscribeAttempts
+        persistState()
+        store.appendLog("UNSUB \(clean) attempt=\(attempts) result=\(result == .oneClickSent ? "one-click" : "url")")
+
+        if case .openURL(let url) = result {
+            statusLine = "Opened opt-out page for \(subscriptions[idx].senderName)"
+            return url
+        }
+        statusLine = "Unsubscribed from \(subscriptions[idx].senderName)"
+        return nil
     }
 }

@@ -4,6 +4,7 @@ import SwiftUI
 
 enum MainTab: String, CaseIterable, Identifiable {
     case activity = "Activity"
+    case subscriptions = "Subscriptions"
     case insights = "AI Insights"
     case rules = "Rules & Accounts"
     case trained = "Trained"
@@ -13,6 +14,7 @@ enum MainTab: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .activity: return "tray.full"
+        case .subscriptions: return "envelope.badge.shield.half.filled"
         case .insights: return "chart.line.uptrend.xyaxis"
         case .rules: return "slider.horizontal.3"
         case .trained: return "sparkles"
@@ -46,6 +48,8 @@ struct MainWindowView: View {
                     switch selectedTab {
                     case .activity:
                         ActivityLogView(engine: engine)
+                    case .subscriptions:
+                        SubscriptionsView(engine: engine)
                     case .insights:
                         AIInsightsView(engine: engine)
                     case .rules:
@@ -356,6 +360,7 @@ private struct SidebarView: View {
     private func badgeText(for tab: MainTab) -> String? {
         switch tab {
         case .activity: return engine.decisions.count > 0 ? "\(engine.decisions.count)" : nil
+        case .subscriptions: return engine.activeSubscriptionsCount > 0 ? "\(engine.activeSubscriptionsCount)" : nil
         case .insights: return engine.aiTotalEvaluated > 0 ? "\(engine.aiAgreementPercent)%" : nil
         case .rules:
             let c = engine.rules.filter(\.enabled).count

@@ -55,6 +55,7 @@ swiftc -O -swift-version 5 -target arm64-apple-macosx26.0 -parse-as-library \
   Sources/MailFilterCore/AIClassifier.swift \
   Sources/MailFilterCore/MailKitEvent.swift \
   Sources/MailFilterCore/RFC822Snippet.swift \
+  Sources/MailFilterCore/UnsubscribeSupport.swift \
   Sources/MailFilterExtension/MailFilterExtension.swift \
   -o "$EXT_BIN"
 

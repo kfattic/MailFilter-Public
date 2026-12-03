@@ -456,4 +456,83 @@ struct MailFilter150Tests {
         #expect(ContactAuditor.preScreen(noreply)?.isSuspect == true)
         #expect(ContactAuditor.preScreen(human) == nil)
     }
+
+    @Test("UnsubscribeSupport parses RFC 8058 & rejects http and Engine enforces 2-try accountability")
+    @MainActor
+    func unsubscribeParsingAndTwoTryAccountability() async {
+        let oneClick = UnsubscribeSupport.parse(
+            listUnsubscribe: "<https://deals.example/unsub?t=1>, <mailto:unsub@deals.example>",
+            listUnsubscribePost: "List-Unsubscribe=One-Click"
+        )
+        #expect(oneClick?.httpURL == "https://deals.example/unsub?t=1")
+        #expect(oneClick?.mailtoURL == "mailto:unsub@deals.example")
+        #expect(oneClick?.supportsOneClick == true)
+
+        let webOnly = UnsubscribeSupport.parse(listUnsubscribe: "<https://deals.example/optout>", listUnsubscribePost: nil)
+        #expect(webOnly?.supportsOneClick == false)
+
+        let mailOnly = UnsubscribeSupport.parse(listUnsubscribe: "<mailto:leave@deals.example>", listUnsubscribePost: "List-Unsubscribe=One-Click")
+        #expect(mailOnly?.mailtoURL == "mailto:leave@deals.example")
+        #expect(mailOnly?.supportsOneClick == false)
+
+        let insecure = UnsubscribeSupport.parse(listUnsubscribe: "<http://insecure.example/unsub>", listUnsubscribePost: "List-Unsubscribe=One-Click")
+        #expect(insecure == nil)
+
+        let dir = tempDir150("mf-unsub")
+        let engine = Engine(
+            store: FilterStore(baseDirectory: dir),
+            mailBridge: RecordingBridge150(),
+            classifier: RecordingClassifier150()
+        )
+        engine.accounts = [AccountConfig(id: "Personal", displayName: "Personal", emailHint: "alex@example.com", enabled: true, destinationFolder: "Junk", availableFolders: ["Junk"])]
+
+        let info = UnsubscribeInfo(httpURL: "https://spammer.example/optout", mailtoURL: nil, supportsOneClick: false)
+        let d1 = FilterDecision(
+            messageID: "u-1", accountName: "Personal", accountTag: "Personal",
+            senderName: "Spammer", senderEmail: "blast@spammer.example", subject: "Deal 1",
+            receivedAt: Date(), status: .moved, matchedRule: "Promos", reason: "Promo",
+            confidence: 95, destinationFolder: "Junk", engineUsed: "Apple Intelligence"
+        )
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "u-1", senderRaw: "blast@spammer.example", subject: "Deal 1",
+            recipientEmails: ["alex@example.com"], receivedAt: Date(), precomputedDecision: d1, unsubscribeInfo: info
+        ))
+        #expect(engine.subscriptions.first?.status == .active)
+
+        _ = await engine.unsubscribeSender("blast@spammer.example")
+        #expect(engine.subscriptions.first?.status == .unsubscribed)
+        #expect(engine.subscriptions.first?.unsubscribeAttempts == 1)
+
+        // Returned 2 days after 1st unsubscribe -> flagged for 2nd try
+        let future1 = Date().addingTimeInterval(48 * 3600)
+        let d2 = FilterDecision(
+            messageID: "u-2", accountName: "Personal", accountTag: "Personal",
+            senderName: "Spammer", senderEmail: "blast@spammer.example", subject: "Deal 2",
+            receivedAt: future1, status: .kept, matchedRule: nil, reason: "Kept",
+            confidence: 70, destinationFolder: "Junk", engineUsed: "Apple Intelligence"
+        )
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "u-2", senderRaw: "blast@spammer.example", subject: "Deal 2",
+            recipientEmails: ["alex@example.com"], receivedAt: future1, precomputedDecision: d2, unsubscribeInfo: info
+        ))
+        #expect(engine.subscriptions.first?.status == .returnedAfterFirstTry)
+
+        _ = await engine.unsubscribeSender("blast@spammer.example")
+        #expect(engine.subscriptions.first?.unsubscribeAttempts == 2)
+
+        // Returned 2 days after 2nd unsubscribe -> ignoresUnsubscribe + auto-added to alwaysFilterSenders
+        let future2 = Date().addingTimeInterval(96 * 3600)
+        let d3 = FilterDecision(
+            messageID: "u-3", accountName: "Personal", accountTag: "Personal",
+            senderName: "Spammer", senderEmail: "blast@spammer.example", subject: "Deal 3",
+            receivedAt: future2, status: .kept, matchedRule: nil, reason: "Kept",
+            confidence: 70, destinationFolder: "Junk", engineUsed: "Apple Intelligence"
+        )
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "u-3", senderRaw: "blast@spammer.example", subject: "Deal 3",
+            recipientEmails: ["alex@example.com"], receivedAt: future2, precomputedDecision: d3, unsubscribeInfo: info
+        ))
+        #expect(engine.subscriptions.first?.status == .ignoresUnsubscribe)
+        #expect(engine.alwaysFilterSenders.contains("blast@spammer.example"))
+    }
 }

@@ -13,7 +13,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
     private static var askedForBody: Set<String> = []
 
     var requiredHeaders: [String] {
-        ["message-id"]
+        ["message-id", "list-unsubscribe", "list-unsubscribe-post"]
     }
 
     func decideAction(
@@ -44,7 +44,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                     recipientEmails: recipientEmails,
                     receivedAt: receivedAt
                 )
-                postToMainApp(event)
+                postToMainApp(for: message, event)
             }
             completionHandler(nil)
             return
@@ -111,7 +111,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                 decisionNote: "Bypassed AI deterministically: \(bypassReason)",
                 usedNuancedContext: usedNuanced
             )
-            postToMainApp(MailKitIncomingEvent(
+            postToMainApp(for: message, MailKitIncomingEvent(
                 messageID: msg.messageID,
                 senderRaw: senderRaw,
                 subject: subject,
@@ -144,7 +144,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                     decisionNote: "Moved natively via MailKit (\(autoFilterReason))",
                     usedNuancedContext: usedNuanced
                 )
-                postToMainApp(MailKitIncomingEvent(
+                postToMainApp(for: message, MailKitIncomingEvent(
                     messageID: msg.messageID,
                     senderRaw: senderRaw,
                     subject: subject,
@@ -173,7 +173,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                     decisionNote: "Matched trained repeat-filter rule (\(autoFilterReason))",
                     usedNuancedContext: usedNuanced
                 )
-                postToMainApp(MailKitIncomingEvent(
+                postToMainApp(for: message, MailKitIncomingEvent(
                     messageID: msg.messageID,
                     senderRaw: senderRaw,
                     subject: subject,
@@ -185,7 +185,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                 return
             } else {
                 // Custom non-Junk destination folder in live mode: hand off to main app.
-                postToMainApp(MailKitIncomingEvent(
+                postToMainApp(for: message, MailKitIncomingEvent(
                     messageID: msg.messageID,
                     senderRaw: senderRaw,
                     subject: subject,
@@ -204,7 +204,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                 completionHandler(.invokeAgainWithBody)
                 return
             }
-            postToMainApp(MailKitIncomingEvent(
+            postToMainApp(for: message, MailKitIncomingEvent(
                 messageID: msg.messageID,
                 senderRaw: senderRaw,
                 subject: subject,
@@ -241,7 +241,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                         decisionNote: result.traceNote.isEmpty ? nil : result.traceNote,
                         usedNuancedContext: usedNuanced
                     )
-                    self.postToMainApp(MailKitIncomingEvent(
+                    self.postToMainApp(for: message, MailKitIncomingEvent(
                         messageID: msg.messageID,
                         senderRaw: senderRaw,
                         subject: subject,
@@ -269,7 +269,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                         decisionNote: result.traceNote.isEmpty ? nil : result.traceNote,
                         usedNuancedContext: usedNuanced
                     )
-                    self.postToMainApp(MailKitIncomingEvent(
+                    self.postToMainApp(for: message, MailKitIncomingEvent(
                         messageID: msg.messageID,
                         senderRaw: senderRaw,
                         subject: subject,
@@ -297,7 +297,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                         decisionNote: result.traceNote.isEmpty ? nil : result.traceNote,
                         usedNuancedContext: usedNuanced
                     )
-                    self.postToMainApp(MailKitIncomingEvent(
+                    self.postToMainApp(for: message, MailKitIncomingEvent(
                         messageID: msg.messageID,
                         senderRaw: senderRaw,
                         subject: subject,
@@ -308,7 +308,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                     completionHandler(nil)
                 } else {
                     // Custom non-Junk destination folder: hand off with snippet already extracted.
-                    self.postToMainApp(MailKitIncomingEvent(
+                    self.postToMainApp(for: message, MailKitIncomingEvent(
                         messageID: msg.messageID,
                         senderRaw: senderRaw,
                         subject: subject,
@@ -320,7 +320,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                 }
             } catch {
                 // Fall back to main app (e.g., if Ollama fallback is enabled or on-device AI is busy).
-                self.postToMainApp(MailKitIncomingEvent(
+                self.postToMainApp(for: message, MailKitIncomingEvent(
                     messageID: msg.messageID,
                     senderRaw: senderRaw,
                     subject: subject,
@@ -343,8 +343,14 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
         return askedForBody.insert(messageID).inserted
     }
 
-    private func postToMainApp(_ event: MailKitIncomingEvent) {
-        guard MailKitDropBox.writeEvent(event) else { return }
+    private func postToMainApp(for message: MEMessage, _ event: MailKitIncomingEvent) {
+        var enriched = event
+        if enriched.unsubscribeInfo == nil {
+            let unsub = message.headers?["list-unsubscribe"]?.first ?? message.headers?["List-Unsubscribe"]?.first
+            let post = message.headers?["list-unsubscribe-post"]?.first ?? message.headers?["List-Unsubscribe-Post"]?.first
+            enriched.unsubscribeInfo = UnsubscribeSupport.parse(listUnsubscribe: unsub, listUnsubscribePost: post)
+        }
+        guard MailKitDropBox.writeEvent(enriched) else { return }
         DistributedNotificationCenter.default().postNotificationName(
             MailKitIncomingEvent.notificationName,
             object: nil,
