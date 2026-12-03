@@ -24,6 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appRun = RunLog("app \(v)", store: FilterStore())
         NSApp.setActivationPolicy(.regular)
         Task { @MainActor in
+            Notifications.shared.start()
+            Engine.shared.onKeptNotification = { decision in
+                Notifications.shared.notifyKept(decision: decision)
+            }
             Engine.shared.start()
             Updates.shared.start()
             if !UserDefaults.standard.bool(forKey: "loginItemRegistered") {

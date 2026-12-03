@@ -112,6 +112,7 @@ public final class Engine {
     public var lastMailKitTriggerDate: Date?
     public var mailKitTriggerCount: Int = 0
     private var lastAgeSweepDate: Date?
+    public var onKeptNotification: ((FilterDecision) -> Void)?
     public var launchAtLogin: Bool = false
     public var launchAtLoginNeedsApproval: Bool = false
     public var launchAtLoginStatusText: String = ""
@@ -1355,6 +1356,9 @@ public final class Engine {
             decisions.insert(decision, at: 0)
             if decisions.count > 2000 {
                 decisions = Array(decisions.prefix(2000))
+            }
+            if decision.status == .kept {
+                onKeptNotification?(decision)
             }
         }
     }

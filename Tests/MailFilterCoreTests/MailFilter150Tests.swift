@@ -396,4 +396,45 @@ struct MailFilter150Tests {
         #expect(out == "Important short email body.")
         #expect(elapsed < .milliseconds(500))
     }
+
+    @Test("onKeptNotification fires only for new kept decisions")
+    @MainActor
+    func keptNotificationHookFiresOnlyForKept() async {
+        let dir = tempDir150("mf-notify")
+        let engine = Engine(
+            store: FilterStore(baseDirectory: dir),
+            mailBridge: RecordingBridge150(),
+            classifier: RecordingClassifier150()
+        )
+        engine.accounts = [AccountConfig(id: "Personal", displayName: "Personal", emailHint: "alex@example.com", enabled: true, destinationFolder: "Junk", availableFolders: ["Junk"])]
+
+        var notifiedIDs: [String] = []
+        engine.onKeptNotification = { decision in
+            notifiedIDs.append(decision.messageID)
+        }
+
+        let keptDecision = FilterDecision(
+            messageID: "k-1", accountName: "Personal", accountTag: "Personal",
+            senderName: "Colleague", senderEmail: "colleague@example.com", subject: "Lunch",
+            receivedAt: Date(), status: .kept, matchedRule: nil, reason: "Direct message",
+            confidence: 95, destinationFolder: "Junk", engineUsed: "Apple Intelligence"
+        )
+        let movedDecision = FilterDecision(
+            messageID: "m-1", accountName: "Personal", accountTag: "Personal",
+            senderName: "Promo", senderEmail: "promo@shop.example", subject: "Sale",
+            receivedAt: Date(), status: .moved, matchedRule: "Promos", reason: "Sale promo",
+            confidence: 95, destinationFolder: "Junk", engineUsed: "Apple Intelligence (Native)"
+        )
+
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "k-1", senderRaw: "colleague@example.com", subject: "Lunch",
+            recipientEmails: ["alex@example.com"], receivedAt: Date(), precomputedDecision: keptDecision
+        ))
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "m-1", senderRaw: "promo@shop.example", subject: "Sale",
+            recipientEmails: ["alex@example.com"], receivedAt: Date(), precomputedDecision: movedDecision
+        ))
+
+        #expect(notifiedIDs == ["k-1"])
+    }
 }

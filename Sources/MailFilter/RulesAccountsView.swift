@@ -11,6 +11,7 @@ struct RulesAccountsView: View {
     @State private var newAllowText = ""
     @State private var newNuancedDomainText = ""
     @AppStorage("restartMailAfterUpdate") private var restartMailAfterUpdate: Bool = true
+    @AppStorage("notifyOnKeptEmails") private var notifyOnKeptEmails: Bool = false
     @Environment(\.uiFontSize) private var fontSize
 
     var body: some View {
@@ -135,6 +136,20 @@ struct RulesAccountsView: View {
                         Toggle(
                             "Restart Apple Mail after MailFilter updates (reloads Mail extension)",
                             isOn: $restartMailAfterUpdate
+                        )
+                        .font(.system(size: fontSize, weight: .medium))
+
+                        Toggle(
+                            "Notify when a new email is kept (mute Outlook/Mail alerts to avoid junk banners)",
+                            isOn: Binding(
+                                get: { notifyOnKeptEmails },
+                                set: { newValue in
+                                    notifyOnKeptEmails = newValue
+                                    if newValue {
+                                        Notifications.shared.requestAuthorization()
+                                    }
+                                }
+                            )
                         )
                         .font(.system(size: fontSize, weight: .medium))
 
