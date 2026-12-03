@@ -7,6 +7,9 @@ import Sparkle
 final class Updates: NSObject, SPUUpdaterDelegate {
     static let shared = Updates()
     private var controller: SPUStandardUpdaterController?
+    private nonisolated let elevationLock = NSLock()
+    private nonisolated(unsafe) var elevationGroup: DispatchGroup?
+    private nonisolated(unsafe) var elevationAttemptedForVersion: String?
 
     func start() {
         guard Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") != nil,
@@ -52,7 +55,15 @@ final class Updates: NSObject, SPUUpdaterDelegate {
         FilterStore().appendLog("UPDATE \(item.displayVersionString) available")
     }
 
+    // Only elevate when the user chooses Install, and check live groups rather than stale process access().
+    nonisolated func updater(_ updater: SPUUpdater, userDidMake choice: SPUUserUpdateChoice, forUpdate updateItem: SUAppcastItem, state: SPUUserUpdateState) {
+        guard choice == .install else { return }
+        beginElevationIfNeeded(version: updateItem.displayVersionString)
+    }
+
     nonisolated func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        beginElevationIfNeeded(version: item.displayVersionString)
+        waitForElevation(timeout: 60)
         Self.flushOnMain()
     }
 
@@ -69,6 +80,46 @@ final class Updates: NSObject, SPUUpdaterDelegate {
             MainActor.assumeIsolated { Engine.shared.flushStateSync() }
         } else {
             DispatchQueue.main.sync { MainActor.assumeIsolated { Engine.shared.flushStateSync() } }
+        }
+    }
+
+    nonisolated private func beginElevationIfNeeded(version: String) {
+        elevationLock.lock()
+        if elevationAttemptedForVersion == version {
+            elevationLock.unlock()
+            return
+        }
+        elevationAttemptedForVersion = version
+        let group = DispatchGroup()
+        group.enter()
+        elevationGroup = group
+        elevationLock.unlock()
+
+        let hintURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "corp.sap.privileges")
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { group.leave() }
+            PrivilegesSupport.attemptPrivilegesElevation(
+                version: version,
+                privilegesAppURL: hintURL
+            ) { message in
+                FilterStore().appendLog(message)
+            }
+        }
+    }
+
+    nonisolated private func waitForElevation(timeout: TimeInterval = 60) {
+        elevationLock.lock()
+        let group = elevationGroup
+        elevationLock.unlock()
+        guard let group else { return }
+
+        if Thread.isMainThread {
+            let deadline = Date().addingTimeInterval(timeout)
+            while group.wait(timeout: .now()) == .timedOut && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+            }
+        } else {
+            _ = group.wait(timeout: .now() + timeout)
         }
     }
 }
