@@ -7,12 +7,14 @@ import Sparkle
 final class Updates: NSObject, SPUUpdaterDelegate {
     static let shared = Updates()
     private var controller: SPUStandardUpdaterController?
+    private var observers: [NSObjectProtocol] = []
     private nonisolated let elevationLock = NSLock()
     private nonisolated(unsafe) var elevationGroup: DispatchGroup?
     private nonisolated(unsafe) var elevationAttemptedForVersion: String?
 
     func start() {
-        guard Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") != nil,
+        guard controller == nil,
+              Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") != nil,
               Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil else { return }
 
         let c = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
@@ -29,9 +31,34 @@ final class Updates: NSObject, SPUUpdaterDelegate {
             return
         }
         controller = c
+        installContinuousCheckObservers()
         if u.canCheckForUpdates && !u.sessionInProgress {
             u.checkForUpdatesInBackground()
         }
+    }
+
+    private func installContinuousCheckObservers() {
+        guard observers.isEmpty else { return }
+        let activeObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkIfStale(minInterval: 60 * 60)
+            }
+        }
+        let wakeObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(10))
+                self?.checkIfStale(minInterval: 30 * 60)
+            }
+        }
+        observers = [activeObs, wakeObs]
     }
 
     func checkManually() {
@@ -45,9 +72,9 @@ final class Updates: NSObject, SPUUpdaterDelegate {
         c.checkForUpdates(nil)
     }
 
-    func checkIfStale() {
+    func checkIfStale(minInterval: TimeInterval = 15 * 60) {
         guard let u = controller?.updater, u.canCheckForUpdates, !u.sessionInProgress else { return }
-        if let last = u.lastUpdateCheckDate, Date().timeIntervalSince(last) < 15 * 60 { return }
+        if let last = u.lastUpdateCheckDate, Date().timeIntervalSince(last) < minInterval { return }
         u.checkForUpdatesInBackground()
     }
 
