@@ -2,6 +2,8 @@
 
 A native macOS app and bundled MailKit extension that keeps Apple Mail Inboxes focused using **on-device Apple Intelligence** (`FoundationModels`) — with **zero cloud AI calls**, **zero OAuth**, and **zero stored mail passwords**.
 
+> Inspired by [**Mail Triage**](https://github.com/bigdoodr/MailTriage), built by my colleague [Casey Scruggs (@bigdoodr)](https://github.com/bigdoodr).
+
 ![Activity View](docs/screenshots/activity.png)
 
 ## Features
