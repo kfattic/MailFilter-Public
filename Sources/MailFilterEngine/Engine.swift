@@ -193,6 +193,8 @@ public final class Engine {
         )
         store.saveSync(state)
         syncExtensionConfig()
+        // Claude S2 rest (1.5.13): wait for pending config.json writes before the app quits.
+        Self.configWriteQueue.sync {}
     }
 
     public func clearExtensionHeartbeat() {
@@ -1522,8 +1524,11 @@ public final class Engine {
         lastExtensionConfigData = digest
         let dir = configContainerDirectory
         // Claude S2: a serial queue keeps config.json writes in the order they were made.
-        Self.configWriteQueue.async {
-            MailKitDropBox.writeConfig(config, to: dir)
+        Self.configWriteQueue.async { [weak self] in
+            if !MailKitDropBox.writeConfig(config, to: dir) {
+                // Failed write: forget the digest so the next sync retries instead of skipping as "unchanged".
+                Task { @MainActor [weak self] in self?.lastExtensionConfigData = nil }
+            }
         }
     }
 

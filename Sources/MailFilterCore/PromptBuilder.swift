@@ -372,23 +372,43 @@ public enum PromptBuilder {
         return days
     }
 
-    /// One-time migration for notes saved before 1.5.11: the old text parse, snapped up to a picker choice (0 = Off).
-    public static func migratedRetentionDays(forNoteText text: String) -> Int {
-        guard let parsed = extractRetentionDays(text), parsed > 0 else { return 0 }
-        return retentionChoices.first { $0 >= parsed } ?? 90
-    }
+    /// Claude R1b (1.5.13): notes saved before 1.5.11 migrate to Off. The old text guess could set a limit the
+    /// user never picked (e.g. "3 day conference" -> 7 days); the user sets "Filter after" explicitly instead.
+    public static func migratedRetentionDays(forNoteText text: String) -> Int { 0 }
 
     /// Claude S1: a note may be the reason to filter ("Custom User Note") only if it expresses filter intent.
     /// Keep-only notes ("keep schedule updates") never turn into a filter reason on their own.
     public static func noteHasFilterIntent(_ note: SenderNote) -> Bool {
         if effectiveRetentionDays(note) != nil { return true }
         let lower = note.note.lowercased()
-        let markers = [
-            "filter", "junk", "spam", "trash", "delete", "remove", "ignore", "unsubscribe",
+        // Phrases that already carry the negation themselves ("don't need these") count as filter intent.
+        let negativePhrases = [
             "don't need", "dont need", "do not need", "don't want", "dont want", "do not want",
-            "not interested", "no longer", "move ", "get rid", "older",
+            "not interested", "no longer", "of no use", "no use to me",
         ]
-        return markers.contains { lower.contains($0) }
+        if negativePhrases.contains(where: { lower.contains($0) }) { return true }
+        // Claude S1b: action words count only when no negation comes before them in the same clause
+        // ("never filter or remove" is keep-only; "keep receipts but filter promos" is filter intent).
+        let markers = ["filter", "junk", "spam", "trash", "delete", "remove", "ignore", "unsubscribe", "move ", "get rid", "older"]
+        let negations = ["never", "don't", "dont", "do not", "not", "no", "without", "stop", "normally", "otherwise"]
+        var clauses: [String] = []
+        var current = ""
+        for ch in lower {
+            if ",;.!?\n".contains(ch) { clauses.append(current); current = "" } else { current.append(ch) }
+        }
+        clauses.append(current)
+        clauses = clauses.flatMap { $0.components(separatedBy: " but ") }
+        for clause in clauses {
+            for marker in markers {
+                guard let r = clause.range(of: marker) else { continue }
+                let words = clause[..<r.lowerBound]
+                    .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'")).inverted)
+                    .filter { !$0.isEmpty }
+                let before = " " + words.joined(separator: " ") + " "
+                if !negations.contains(where: { before.contains(" \($0) ") }) { return true }
+            }
+        }
+        return false
     }
 
     public static func mentionsRetentionAge(_ note: String) -> Bool {

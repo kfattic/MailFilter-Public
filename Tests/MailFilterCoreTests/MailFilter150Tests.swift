@@ -306,6 +306,15 @@ struct MailFilter150Tests {
         let filterish = SenderNote(sender: "deals@shop.example", note: "Filter promos, keep receipts")
         let aged = SenderNote(sender: "news@paper.example", note: "Daily paper", retentionDays: 14)
         #expect(!PromptBuilder.noteHasFilterIntent(keepOnly))
+        // S1b (1.5.13): negated action words are keep-only.
+        #expect(!PromptBuilder.noteHasFilterIntent(SenderNote(sender: "a@b.example", note: "Keep everything from her, never filter or remove")))
+        #expect(!PromptBuilder.noteHasFilterIntent(SenderNote(sender: "a@b.example", note: "Do not move these to junk")))
+        #expect(PromptBuilder.noteHasFilterIntent(SenderNote(sender: "a@b.example", note: "Keep receipts but filter their promos")))
+        #expect(PromptBuilder.noteHasFilterIntent(SenderNote(sender: "a@b.example", note: "filter their promos")))
+        #expect(PromptBuilder.noteHasFilterIntent(SenderNote(sender: "a@b.example", note: "I don't need these anymore")))
+        #expect(PromptBuilder.noteHasFilterIntent(SenderNote(sender: "a@b.example", note: "This is clearly spam")))
+        #expect(!PromptBuilder.noteHasFilterIntent(SenderNote(sender: "a@b.example", note: "It would normally be junk, but this is our local paper, so I actually want to look at it daily.")))
+        #expect(PromptBuilder.noteHasFilterIntent(SenderNote(sender: "a@b.example", note: "If this had a statement update I would want it, but something like this, I would consider SPAM...")))
         #expect(PromptBuilder.noteHasFilterIntent(filterish))
         #expect(PromptBuilder.noteHasFilterIntent(aged))
         let kept = AIClassifier.finalize(shouldFilter: true, matchedRule: "none", reason: "Not schedule", confidence: 90,
@@ -319,9 +328,9 @@ struct MailFilter150Tests {
 
     @Test("R1: Filter after picker migration and explicit age limit")
     func r1RetentionPickerAndClassify() async throws {
-        #expect(PromptBuilder.migratedRetentionDays(forNoteText: "I always want emails within the past week or two and older moved to Junk.") == 14)
-        #expect(PromptBuilder.migratedRetentionDays(forNoteText: "Keep all receipts from this vendor.") == 0)
-        #expect(PromptBuilder.migratedRetentionDays(forNoteText: "Keep for 7 days") == 7)
+        // R1b (1.5.13): pre-1.5.11 notes migrate to Off, never a guessed value.
+        #expect(PromptBuilder.migratedRetentionDays(forNoteText: "Keep anything about the 3 day conference; filter older promos") == 0)
+        #expect(PromptBuilder.migratedRetentionDays(forNoteText: "I always want emails within the past week or two and older moved to Junk.") == 0)
         #expect(PromptBuilder.effectiveRetentionDays(SenderNote(sender: "a@b.example", note: "x", retentionDays: 0)) == nil)
         #expect(PromptBuilder.effectiveRetentionDays(SenderNote(sender: "a@b.example", note: "x")) == nil)
 
