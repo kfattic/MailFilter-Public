@@ -162,6 +162,7 @@ struct MailFilterCoreTests {
             ("discoverAccounts", MailBridge.discoverAccountsScript()),
             ("fetchRecentInboxHeaders", MailBridge.fetchRecentInboxHeadersScript(accountName: "Work", maxCount: 50)),
             ("fetchMessageSnippet", MailBridge.fetchMessageSnippetScript(messageID: "id-1", accountName: "Personal")),
+            ("fetchMessageSnippets", MailBridge.fetchMessageSnippetsScript(messageIDs: ["id-1", "id-2"], accountName: "Personal")),
             ("moveMessage", MailBridge.moveMessageScript(messageID: "id-1", accountName: "Personal", fromMailbox: "INBOX", toMailbox: "Filtered", timeoutSeconds: 30)),
             ("moveMessagesBatch", MailBridge.moveMessagesBatchScript(messageIDs: ["id-1", "id-2"], accountName: "Personal", fromMailbox: "INBOX", toMailbox: "Filtered", maxMoves: 25)),
             ("openMessage", MailBridge.openMessageScript(messageID: "id-1", accountName: "Personal", mailboxName: "INBOX")),

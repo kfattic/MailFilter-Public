@@ -97,6 +97,15 @@ public enum UnsubscribeSupport {
         return UnsubscribeInfo(httpURL: httpsTarget, mailtoURL: mailtoTarget, supportsOneClick: oneClick)
     }
 
+    /// Claude U1: ephemeral, cookie-free, cache-free session that only follows same-host HTTPS redirects.
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: SameHostHTTPSRedirectDelegate(), delegateQueue: nil)
+    }()
+
     public static func performUnsubscribe(_ info: UnsubscribeInfo) async -> UnsubscribeAttemptResult {
         if info.supportsOneClick, let urlStr = info.httpURL, let url = URL(string: urlStr) {
             var req = URLRequest(url: url)
@@ -105,7 +114,7 @@ public enum UnsubscribeSupport {
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.httpBody = Data("List-Unsubscribe=One-Click".utf8)
             do {
-                let (_, response) = try await URLSession.shared.data(for: req)
+                let (_, response) = try await Self.session.data(for: req)
                 if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                     return .oneClickSent
                 }
@@ -121,5 +130,19 @@ public enum UnsubscribeSupport {
             return .openURL(url)
         }
         return .failed("No valid unsubscribe link")
+    }
+}
+
+/// Allows a redirect only when it stays on HTTPS and on the original host; otherwise the redirect is not followed.
+final class SameHostHTTPSRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        let sameHost = request.url?.host?.lowercased() == task.originalRequest?.url?.host?.lowercased()
+        let isHTTPS = request.url?.scheme?.lowercased() == "https"
+        return (sameHost && isHTTPS) ? request : nil
     }
 }

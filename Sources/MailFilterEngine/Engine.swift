@@ -123,6 +123,7 @@ public final class Engine {
     public var launchAtLoginStatusText: String = ""
 
     private let store: FilterStore
+    private static let configWriteQueue = DispatchQueue(label: "io.github.kfattic.mailfilter.config", qos: .utility)
     private let mailBridge: any MailBridging
     private let classifier: any Classifying
     private let dropBoxDirectory: URL?
@@ -556,11 +557,31 @@ public final class Engine {
                 let unseen = headers.filter { !seenMessageIDs.contains($0.messageID) }
                 var toMoveIDs: [String] = []
 
+                // Claude #16 + #14: prewarm the model once, and read every needed body in one AppleScript.
+                let aiCandidates = unseen.filter {
+                    PromptBuilder.shouldBypass(message: $0, settings: settingsSnapshot) == nil &&
+                        PromptBuilder.shouldAutoFilter(message: $0, settings: settingsSnapshot) == nil
+                }
+                if !aiCandidates.isEmpty && aiAvailable {
+                    classifier.prewarm(settings: settingsSnapshot)
+                }
+                let needBodyIDs = aiCandidates
+                    .filter { $0.snippet.isEmpty && (settingsSnapshot.includeMessageBody || PromptBuilder.isNuancedSender($0.senderEmail, settings: settingsSnapshot)) }
+                    .map(\.messageID)
+                var batchSnippets: [String: String] = [:]
+                if needBodyIDs.count > 1 {
+                    statusLine = "Reading \(needBodyIDs.count) bodies (\(account.shortTag))…"
+                    batchSnippets = (try? await mailBridge.fetchMessageSnippets(messageIDs: needBodyIDs, accountName: account.id)) ?? [:]
+                }
+
                 for (index, var msg) in unseen.enumerated() {
                     guard claim(msg.messageID) else { continue }
                     defer { release(msg.messageID) }
 
                     statusLine = "Scoring \(index + 1)/\(unseen.count) (\(account.shortTag))…"
+                    if msg.snippet.isEmpty, let pre = batchSnippets[msg.messageID], !pre.isEmpty {
+                        msg.snippet = pre
+                    }
                     guard let snippet = await snippetIfNeeded(for: msg, account: account, settings: settingsSnapshot) else {
                         if (bodyAttempts[msg.messageID] ?? 0) >= 3 {
                             let fallbackDecision = FilterDecision(
@@ -1493,7 +1514,8 @@ public final class Engine {
         }
         lastExtensionConfigData = digest
         let dir = configContainerDirectory
-        DispatchQueue.global(qos: .utility).async {
+        // Claude S2: a serial queue keeps config.json writes in the order they were made.
+        Self.configWriteQueue.async {
             MailKitDropBox.writeConfig(config, to: dir)
         }
     }

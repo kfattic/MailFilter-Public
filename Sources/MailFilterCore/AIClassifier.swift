@@ -3,6 +3,12 @@ import FoundationModels
 
 public protocol Classifying: Sendable {
     func classify(message: IncomingMessage, settings: FilterSettings) async throws -> ClassificationResult
+    func prewarm(settings: FilterSettings)
+}
+
+public extension Classifying {
+    /// Default: nothing to prewarm.
+    func prewarm(settings: FilterSettings) {}
 }
 
 public struct ClassificationResult: Equatable, Sendable {
@@ -74,6 +80,17 @@ public struct AIClassifier: Classifying, Sendable {
     }
 
     public init() {}
+
+    /// Claude #16: load the on-device model before the first classification of a scan, so the first
+    /// message does not pay the model-load cost. Called only when at least one message will reach the AI.
+    public func prewarm(settings: FilterSettings) {
+        guard SystemLanguageModel.default.isAvailable else { return }
+        let session = LanguageModelSession(
+            model: SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations),
+            instructions: PromptBuilder.buildInstructions(rules: settings.rules, trainedExamples: settings.trainedExamples, forSender: "")
+        )
+        session.prewarm()
+    }
 
     public static func availabilitySummary() -> (available: Bool, label: String) {
         let model = SystemLanguageModel.default

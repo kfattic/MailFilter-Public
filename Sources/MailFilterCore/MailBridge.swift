@@ -25,6 +25,7 @@ public protocol MailBridging: Sendable {
         skipIDs: [String]
     ) async throws -> [IncomingMessage]
     func fetchMessageSnippetResult(messageID: String, accountName: String) async -> MailBridge.SnippetResult
+    func fetchMessageSnippets(messageIDs: [String], accountName: String) async throws -> [String: String]
     func moveMessage(
         messageID: String,
         accountName: String,
@@ -44,6 +45,11 @@ public protocol MailBridging: Sendable {
     ) async throws -> [String]
     func openMessage(messageID: String, accountName: String, mailboxName: String) async throws
     func fetchSentRecipients(limit: Int) async throws -> [String]
+}
+
+public extension MailBridging {
+    /// Default: no batch support, so callers fall back to per-message `fetchMessageSnippetResult`.
+    func fetchMessageSnippets(messageIDs: [String], accountName: String) async throws -> [String: String] { [:] }
 }
 
 public struct MailBridge: MailBridging, Sendable {
@@ -393,6 +399,48 @@ public struct MailBridge: MailBridging, Sendable {
         return messages
     }
 
+    /// AppleScript lines (Claude #18c) that set `targetMsg` (or leave it missing value) by scanning the newest
+    /// `scanCount` message ids of mailbox variable `boxVar`, with an optional `whose` fallback for boxes <= 500.
+    static func findMessageBlock(boxVar: String, safeID: String, scanCount: Int = 250, allowWhoseFallback: Bool) -> String {
+        let fallback = allowWhoseFallback ? """
+        if targetMsg is missing value and totalMsgs <= 500 then
+            set hits to (every message of \(boxVar) whose message id is "\(safeID)")
+            if (count of hits) > 0 then set targetMsg to item 1 of hits
+        end if
+        """ : ""
+        return """
+        set targetMsg to missing value
+        set totalMsgs to count of messages of \(boxVar)
+        if totalMsgs > 0 then
+            set scanCount to \(scanCount)
+            if totalMsgs < scanCount then set scanCount to totalMsgs
+            set startIdx to 1
+            set endIdx to scanCount
+            if totalMsgs > 1 then
+                set firstDate to date received of (message 1 of \(boxVar))
+                set lastDate to date received of (message totalMsgs of \(boxVar))
+                if lastDate > firstDate then
+                    set startIdx to totalMsgs - scanCount + 1
+                    set endIdx to totalMsgs
+                end if
+            end if
+            set msgIDs to message id of messages startIdx thru endIdx of \(boxVar)
+            if class of msgIDs is not list then set msgIDs to {msgIDs}
+            repeat with k from (count of msgIDs) to 1 by -1
+                try
+                    set mv to item k of msgIDs
+                    if mv is not missing value and (mv as text) is "\(safeID)" then
+                        set msgIdx to startIdx + k - 1
+                        set targetMsg to message msgIdx of \(boxVar)
+                        exit repeat
+                    end if
+                end try
+            end repeat
+        end if
+        \(fallback)
+        """
+    }
+
     public static func fetchMessageSnippetScript(messageID: String, accountName: String) -> String {
         let safeAcct = escapeAppleScriptString(accountName)
         let safeID = escapeAppleScriptString(messageID)
@@ -411,38 +459,7 @@ public struct MailBridge: MailBridging, Sendable {
                     end try
                 end try
                 if targetBox is missing value then return ""
-                set targetMsg to missing value
-                set totalMsgs to count of messages of targetBox
-                if totalMsgs > 0 then
-                    set scanCount to 250
-                    if totalMsgs < scanCount then set scanCount to totalMsgs
-                    set startIdx to 1
-                    set endIdx to scanCount
-                    if totalMsgs > 1 then
-                        set firstDate to date received of (message 1 of targetBox)
-                        set lastDate to date received of (message totalMsgs of targetBox)
-                        if lastDate > firstDate then
-                            set startIdx to totalMsgs - scanCount + 1
-                            set endIdx to totalMsgs
-                        end if
-                    end if
-                    set msgIDs to message id of messages startIdx thru endIdx of targetBox
-                    if class of msgIDs is not list then set msgIDs to {msgIDs}
-                    repeat with k from (count of msgIDs) to 1 by -1
-                        try
-                            set mv to item k of msgIDs
-                            if mv is not missing value and (mv as text) is "\(safeID)" then
-                                set msgIdx to startIdx + k - 1
-                                set targetMsg to message msgIdx of targetBox
-                                exit repeat
-                            end if
-                        end try
-                    end repeat
-                end if
-                if targetMsg is missing value and totalMsgs <= 500 then
-                    set hits to (every message of targetBox whose message id is "\(safeID)")
-                    if (count of hits) > 0 then set targetMsg to item 1 of hits
-                end if
+                \(findMessageBlock(boxVar: "targetBox", safeID: safeID, allowWhoseFallback: true))
                 if targetMsg is missing value then return ""
                 set rawBody to ""
                 try
@@ -481,6 +498,103 @@ public struct MailBridge: MailBridging, Sendable {
             return snippet
         }
         return ""
+    }
+
+    /// One AppleScript round-trip (Claude #14) that reads the newest 250 ids once and returns
+    /// `id<US>body` records joined by RS for up to 25 wanted message ids.
+    public static func fetchMessageSnippetsScript(messageIDs: [String], accountName: String, maxChars: Int = 700) -> String {
+        let safeAcct = escapeAppleScriptString(accountName)
+        let wanted = messageIDs.prefix(25).map { "\"\(escapeAppleScriptString($0))\"" }.joined(separator: ", ")
+        return """
+        if application "Mail" is not running then return ""
+        set rs to character id 30
+        set us to character id 31
+        set wantedIDs to {\(wanted)}
+        set outLines to {}
+        with timeout of 60 seconds
+            tell application "Mail"
+                set acct to account "\(safeAcct)"
+                set targetBox to missing value
+                try
+                    set targetBox to mailbox "INBOX" of acct
+                on error
+                    try
+                        set targetBox to mailbox "Inbox" of acct
+                    end try
+                end try
+                if targetBox is missing value then return ""
+                set totalMsgs to count of messages of targetBox
+                if totalMsgs is 0 then return ""
+                set scanCount to 250
+                if totalMsgs < scanCount then set scanCount to totalMsgs
+                set startIdx to 1
+                set endIdx to scanCount
+                if totalMsgs > 1 then
+                    set firstDate to date received of (message 1 of targetBox)
+                    set lastDate to date received of (message totalMsgs of targetBox)
+                    if lastDate > firstDate then
+                        set startIdx to totalMsgs - scanCount + 1
+                        set endIdx to totalMsgs
+                    end if
+                end if
+                set msgIDs to message id of messages startIdx thru endIdx of targetBox
+                if class of msgIDs is not list then set msgIDs to {msgIDs}
+                set foundCount to 0
+                repeat with k from (count of msgIDs) to 1 by -1
+                    try
+                        set mv to item k of msgIDs
+                        if mv is not missing value then
+                            set mid to (mv as text)
+                            if wantedIDs contains mid then
+                                set msgIdx to startIdx + k - 1
+                                set bodyText to ""
+                                try
+                                    set bodyText to (content of (message msgIdx of targetBox)) as text
+                                end try
+                                if (length of bodyText) > \(maxChars) then set bodyText to text 1 thru \(maxChars) of bodyText
+                                set end of outLines to (mid & us & bodyText)
+                                set foundCount to foundCount + 1
+                                if foundCount >= (count of wantedIDs) then exit repeat
+                            end if
+                        end if
+                    end try
+                end repeat
+            end tell
+        end timeout
+        set cleaned to {}
+        repeat with ln in outLines
+            set end of cleaned to my stripRS(ln as text)
+        end repeat
+        set AppleScript's text item delimiters to rs
+        set resultText to cleaned as text
+        set AppleScript's text item delimiters to ""
+        return resultText
+
+        on stripRS(t)
+            set AppleScript's text item delimiters to character id 30
+            set parts to text items of t
+            set AppleScript's text item delimiters to " "
+            set outStr to parts as text
+            set AppleScript's text item delimiters to ""
+            return outStr
+        end stripRS
+        """
+    }
+
+    /// messageID -> snippet (whitespace-collapsed, <= 700 chars). Missing keys = not found.
+    public func fetchMessageSnippets(messageIDs: [String], accountName: String) async throws -> [String: String] {
+        guard !messageIDs.isEmpty else { return [:] }
+        guard Self.isMailRunning() else { throw MailBridgeError.mailNotRunning }
+        let raw = try await runAppleScript(Self.fetchMessageSnippetsScript(messageIDs: messageIDs, accountName: accountName))
+        var out: [String: String] = [:]
+        for rec in raw.components(separatedBy: Self.recordSeparator) {
+            let parts = rec.components(separatedBy: Self.unitSeparator)
+            guard parts.count >= 2 else { continue }
+            let id = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = PromptBuilder.truncateSnippet(parts.dropFirst().joined(separator: " "), limit: 700)
+            if !id.isEmpty, !body.isEmpty { out[id] = body }
+        }
+        return out
     }
 
     public static func moveMessageScript(
@@ -528,38 +642,7 @@ public struct MailBridge: MailBridging, Sendable {
                 end try
                 if dstBox is missing value then error "Destination mailbox not available"
 
-                set targetMsg to missing value
-                set totalMsgs to count of messages of srcBox
-                if totalMsgs > 0 then
-                    set scanCount to \(clampedWindow)
-                    if totalMsgs < scanCount then set scanCount to totalMsgs
-                    set startIdx to 1
-                    set endIdx to scanCount
-                    if totalMsgs > 1 then
-                        set firstDate to date received of (message 1 of srcBox)
-                        set lastDate to date received of (message totalMsgs of srcBox)
-                        if lastDate > firstDate then
-                            set startIdx to totalMsgs - scanCount + 1
-                            set endIdx to totalMsgs
-                        end if
-                    end if
-                    set msgIDs to message id of messages startIdx thru endIdx of srcBox
-                    if class of msgIDs is not list then set msgIDs to {msgIDs}
-                    repeat with k from (count of msgIDs) to 1 by -1
-                        try
-                            set mv to item k of msgIDs
-                            if mv is not missing value and (mv as text) is "\(safeID)" then
-                                set msgIdx to startIdx + k - 1
-                                set targetMsg to message msgIdx of srcBox
-                                exit repeat
-                            end if
-                        end try
-                    end repeat
-                end if
-                if targetMsg is missing value and totalMsgs <= 500 then
-                    set hits to (every message of srcBox whose message id is "\(safeID)")
-                    if (count of hits) > 0 then set targetMsg to item 1 of hits
-                end if
+                \(findMessageBlock(boxVar: "srcBox", safeID: safeID, scanCount: clampedWindow, allowWhoseFallback: true))
                 if targetMsg is missing value then error "Message not found in recent \(safeFrom)"
                 move targetMsg to dstBox
             end tell
@@ -774,34 +857,7 @@ public struct MailBridge: MailBridging, Sendable {
                     end try
                 end try
                 if mb is missing value then error "Mailbox not found"
-                set targetMsg to missing value
-                set totalMsgs to count of messages of mb
-                if totalMsgs > 0 then
-                    set scanCount to 250
-                    if totalMsgs < scanCount then set scanCount to totalMsgs
-                    set startIdx to 1
-                    set endIdx to scanCount
-                    if totalMsgs > 1 then
-                        set firstDate to date received of (message 1 of mb)
-                        set lastDate to date received of (message totalMsgs of mb)
-                        if lastDate > firstDate then
-                            set startIdx to totalMsgs - scanCount + 1
-                            set endIdx to totalMsgs
-                        end if
-                    end if
-                    set msgIDs to message id of messages startIdx thru endIdx of mb
-                    if class of msgIDs is not list then set msgIDs to {msgIDs}
-                    repeat with k from (count of msgIDs) to 1 by -1
-                        try
-                            set mv to item k of msgIDs
-                            if mv is not missing value and (mv as text) is "\(safeID)" then
-                                set msgIdx to startIdx + k - 1
-                                set targetMsg to message msgIdx of mb
-                                exit repeat
-                            end if
-                        end try
-                    end repeat
-                end if
+                \(findMessageBlock(boxVar: "mb", safeID: safeID, allowWhoseFallback: false))
                 if targetMsg is not missing value then
                     open targetMsg
                     activate

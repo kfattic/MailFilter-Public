@@ -8,6 +8,8 @@ final class RecordingBridge150: MailBridging, @unchecked Sendable {
     var snippetCalls = 0
     var moveCalls = 0
     var batchCalls = 0
+    var batchSnippetCalls = 0
+    var batchSnippetIDs: [String] = []
     var headersToReturn: [IncomingMessage] = []
 
     func isMailRunning() -> Bool { true }
@@ -18,6 +20,10 @@ final class RecordingBridge150: MailBridging, @unchecked Sendable {
     func fetchMessageSnippetResult(messageID: String, accountName: String) async -> MailBridge.SnippetResult {
         lock.lock(); snippetCalls += 1; lock.unlock()
         return .text("Fetched from Mail")
+    }
+    func fetchMessageSnippets(messageIDs: [String], accountName: String) async throws -> [String: String] {
+        lock.lock(); batchSnippetCalls += 1; batchSnippetIDs = messageIDs; lock.unlock()
+        return Dictionary(uniqueKeysWithValues: messageIDs.map { ($0, "Batch body for \($0)") })
     }
     func moveMessage(messageID: String, accountName: String, fromMailbox: String, toMailbox: String, scanWindow: Int, timeoutSeconds: Int) async throws {
         lock.lock(); moveCalls += 1; lock.unlock()
@@ -30,7 +36,16 @@ final class RecordingBridge150: MailBridging, @unchecked Sendable {
     func fetchSentRecipients(limit: Int) async throws -> [String] { [] }
 }
 
+final class PrewarmCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _count = 0
+    var count: Int { lock.lock(); defer { lock.unlock() }; return _count }
+    func bump() { lock.lock(); _count += 1; lock.unlock() }
+}
+
 struct RecordingClassifier150: Classifying {
+    var prewarms: PrewarmCounter? = nil
+    func prewarm(settings: FilterSettings) { prewarms?.bump() }
     func classify(message: IncomingMessage, settings: FilterSettings) async throws -> ClassificationResult {
         if let bypass = PromptBuilder.shouldBypass(message: message, settings: settings) {
             return ClassificationResult(shouldFilter: false, matchedRule: nil, reason: bypass, confidence: 100, engineUsed: "Rule Bypass")
@@ -245,6 +260,44 @@ struct MailFilter150Tests {
 
         #expect(bridge.snippetCalls == 0)
         #expect(engine.decisions.count == 2)
+    }
+
+    @MainActor
+    @Test("scanNow batch-fetches needed bodies in one call and prewarms the model once")
+    func scanNowBatchSnippetsAndPrewarm() async {
+        let bridge = RecordingBridge150()
+        bridge.headersToReturn = (1...3).map { i in
+            IncomingMessage(
+                messageID: "batch-\(i)",
+                accountName: "Personal",
+                senderRaw: "Shop \(i) <news\(i)@shop.example>",
+                senderName: "Shop \(i)",
+                senderEmail: "news\(i)@shop.example",
+                subject: "Update \(i)",
+                snippet: "",
+                receivedAt: Date(),
+                wasRepliedTo: false
+            )
+        }
+        let prewarms = PrewarmCounter()
+        let engine = Engine(
+            store: FilterStore(baseDirectory: tempDir150("mf-batch")),
+            mailBridge: bridge,
+            classifier: RecordingClassifier150(prewarms: prewarms)
+        )
+        engine.accounts = [AccountConfig(id: "Personal", displayName: "Personal", emailHint: "alex@example.com", enabled: true, destinationFolder: "Junk", availableFolders: ["Junk"])]
+        engine.includeMessageBody = true
+        engine.ollamaFallbackEnabled = true
+        engine.dryRun = true
+
+        await engine.scanNow(manual: true)
+
+        #expect(bridge.batchSnippetCalls == 1)
+        #expect(Set(bridge.batchSnippetIDs) == ["batch-1", "batch-2", "batch-3"])
+        #expect(bridge.snippetCalls == 0)
+        #expect(prewarms.count == (engine.aiAvailable ? 1 : 0))
+        #expect(engine.decisions.count == 3)
+        #expect(engine.decisions.allSatisfy { $0.reason.hasPrefix("Kept: Batch body for batch-") })
     }
 
     @Test("Smart Note takes highest priority and omits bulk-subdomain rule")
