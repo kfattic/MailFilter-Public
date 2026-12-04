@@ -300,12 +300,131 @@ struct MailFilter150Tests {
         #expect(engine.decisions.allSatisfy { $0.reason.hasPrefix("Kept: Batch body for batch-") })
     }
 
-    @Test("Smart Note takes highest priority and omits bulk-subdomain rule")
+    @Test("S1: keep-only note cannot become the filter reason; filter-intent note can")
+    func s1NoteIntentGuardsFinalize() {
+        let keepOnly = SenderNote(sender: "colleague@partner.example", note: "Keep schedule updates")
+        let filterish = SenderNote(sender: "deals@shop.example", note: "Filter promos, keep receipts")
+        let aged = SenderNote(sender: "news@paper.example", note: "Daily paper", retentionDays: 14)
+        #expect(!PromptBuilder.noteHasFilterIntent(keepOnly))
+        #expect(PromptBuilder.noteHasFilterIntent(filterish))
+        #expect(PromptBuilder.noteHasFilterIntent(aged))
+        let kept = AIClassifier.finalize(shouldFilter: true, matchedRule: "none", reason: "Not schedule", confidence: 90,
+                                         rules: FilterRule.defaults, engine: "AI + Note", hasCustomNote: PromptBuilder.noteHasFilterIntent(keepOnly))
+        #expect(kept.shouldFilter == false)
+        let filtered = AIClassifier.finalize(shouldFilter: true, matchedRule: "none", reason: "Promo", confidence: 90,
+                                             rules: FilterRule.defaults, engine: "AI + Note", hasCustomNote: PromptBuilder.noteHasFilterIntent(filterish))
+        #expect(filtered.shouldFilter == true)
+        #expect(filtered.matchedRule == "Custom User Note")
+    }
+
+    @Test("R1: Filter after picker migration and explicit age limit")
+    func r1RetentionPickerAndClassify() async throws {
+        #expect(PromptBuilder.migratedRetentionDays(forNoteText: "I always want emails within the past week or two and older moved to Junk.") == 14)
+        #expect(PromptBuilder.migratedRetentionDays(forNoteText: "Keep all receipts from this vendor.") == 0)
+        #expect(PromptBuilder.migratedRetentionDays(forNoteText: "Keep for 7 days") == 7)
+        #expect(PromptBuilder.effectiveRetentionDays(SenderNote(sender: "a@b.example", note: "x", retentionDays: 0)) == nil)
+        #expect(PromptBuilder.effectiveRetentionDays(SenderNote(sender: "a@b.example", note: "x")) == nil)
+
+        var s = FilterSettings()
+        s.rules = FilterRule.defaults
+        s.senderNotes = [SenderNote(sender: "news@paper.example", note: "Daily paper", retentionDays: 7)]
+        let old = IncomingMessage(messageID: "r1-a", accountName: "Personal", senderRaw: "", senderName: "Paper",
+                                  senderEmail: "news@paper.example", subject: "Morning edition", snippet: "",
+                                  receivedAt: Date().addingTimeInterval(-10 * 86400), wasRepliedTo: false)
+        let r = try await AIClassifier().classify(message: old, settings: s)
+        #expect(r.shouldFilter == true)
+        #expect(r.matchedRule == "Smart Note age limit")
+        #expect(PromptBuilder.hasProtectedSubject("Your order receipt #1234"))
+    }
+
+    @MainActor
+    @Test("R1: age sweep skips user-kept rows and receipts, queues the rest for Move Now without auto-move")
+    func r1SweepRespectsUserKeep() async {
+        let engine = Engine(
+            store: FilterStore(baseDirectory: tempDir150("mf-r1sweep")),
+            mailBridge: RecordingBridge150(),
+            classifier: RecordingClassifier150()
+        )
+        engine.dryRun = false
+        engine.senderNotes = [SenderNote(sender: "news@paper.example", note: "Daily paper", retentionDays: 7)]
+        func row(_ id: String, _ subject: String, userKept: Bool) -> FilterDecision {
+            var d = FilterDecision(
+                messageID: id, accountName: "Personal", accountTag: "Personal",
+                senderName: "Paper", senderEmail: "news@paper.example", subject: subject,
+                receivedAt: Date().addingTimeInterval(-10 * 86400), status: .kept, matchedRule: nil, reason: "Kept by AI + note",
+                confidence: 90, destinationFolder: "Junk", engineUsed: "AI + Note"
+            )
+            if userKept { d.userOverride = true; d.reason = "Kept & allowed by you" }
+            return d
+        }
+        engine.decisions = [row("s-auto", "Morning edition", userKept: false),
+                            row("s-user", "Morning edition", userKept: true),
+                            row("s-rcpt", "Your subscription receipt", userKept: false)]
+        await engine.sweepAgedSmartNoteDecisions()
+        let auto = engine.decisions.first { $0.messageID == "s-auto" }
+        #expect(auto?.status == .wouldMove)
+        #expect(auto?.autoMoveAttempts == nil)
+        #expect(auto?.userOverride == nil)
+        #expect(engine.decisions.first { $0.messageID == "s-user" }?.status == .kept)
+        #expect(engine.decisions.first { $0.messageID == "s-rcpt" }?.status == .kept)
+    }
+
+    @Test("J1: only the topmost Authentication-Results with aligned DMARC/DKIM pass counts")
+    func j1AuthenticationResults() {
+        let from = "Bank <alerts@bank.example>"
+        #expect(MailKitIncomingEvent.isSenderAuthenticated(headers: ["Authentication-Results": ["mx.example; dkim=pass header.d=bank.example; dmarc=pass (p=reject) header.from=bank.example"]], senderRaw: from))
+        #expect(MailKitIncomingEvent.isSenderAuthenticated(headers: ["authentication-results": ["mx.example; dkim=pass header.i=@bank.example; dmarc=none"]], senderRaw: from))
+        #expect(!MailKitIncomingEvent.isSenderAuthenticated(headers: ["Authentication-Results": ["mx.example; dkim=fail header.d=bank.example; dmarc=fail header.from=bank.example"]], senderRaw: from))
+        #expect(!MailKitIncomingEvent.isSenderAuthenticated(headers: ["Authentication-Results": ["mx.example; dkim=pass header.d=evil.example; dmarc=fail header.from=bank.example"]], senderRaw: from))
+        #expect(!MailKitIncomingEvent.isSenderAuthenticated(headers: ["Authentication-Results": ["mx.example; dmarc=pass header.from=bank.example.evil"]], senderRaw: from))
+        #expect(!MailKitIncomingEvent.isSenderAuthenticated(headers: ["Authentication-Results": ["mx.example; dkim=fail; dmarc=fail", "forged; dmarc=pass header.from=bank.example"]], senderRaw: from))
+        #expect(!MailKitIncomingEvent.isSenderAuthenticated(headers: ["Subject": ["Hi"]], senderRaw: from))
+        #expect(!MailKitIncomingEvent.isSenderAuthenticated(headers: nil, senderRaw: from))
+    }
+
+    @MainActor
+    @Test("J1: unverified or domain-only Always Allow is labelled, not rescued")
+    func j1UnverifiedNotRescued() async {
+        let bridge = RecordingBridge150()
+        let engine = Engine(
+            store: FilterStore(baseDirectory: tempDir150("mf-j1")),
+            mailBridge: bridge,
+            classifier: RecordingClassifier150()
+        )
+        engine.accounts = [AccountConfig(id: "Personal", displayName: "Personal", emailHint: "user@example.com", enabled: true, destinationFolder: "Filtered", availableFolders: ["Filtered", "Junk"])]
+        engine.alwaysAllow = ["alerts@bank.example", "shop.example"]
+        func kept(_ id: String, _ email: String) -> FilterDecision {
+            FilterDecision(messageID: id, accountName: "Personal", accountTag: "Personal", senderName: "X", senderEmail: email,
+                           subject: "Hello", receivedAt: Date(), status: .kept, matchedRule: nil, reason: "Always Allow sender (\(email))",
+                           confidence: 100, destinationFolder: "Filtered", engineUsed: "Rule Bypass")
+        }
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "j1-a", senderRaw: "alerts@bank.example", subject: "Hello", recipientEmails: ["user@example.com"],
+            receivedAt: Date(), precomputedDecision: kept("j1-a", "alerts@bank.example"), serverJunkFolder: "Junk", senderAuthenticated: false))
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "j1-b", senderRaw: "promo@shop.example", subject: "Hello", recipientEmails: ["user@example.com"],
+            receivedAt: Date(), precomputedDecision: kept("j1-b", "promo@shop.example"), serverJunkFolder: "Junk", senderAuthenticated: true))
+        for id in ["j1-a", "j1-b"] {
+            let r = engine.decisions.first { $0.messageID == id }
+            #expect(r?.status == .kept)
+            #expect(r?.destinationFolder == "Junk")
+            #expect(r?.reason.hasPrefix("In Junk (server filter) · Always Allow sender, not verified · ") == true)
+        }
+        #expect(bridge.moveCalls == 0)
+    }
+
+    @Test("S1: Smart Note outranks rules but keeps safety lines and never filters 'not mentioned'")
     func smartNotePriorityInInstructions() {
         let note = SenderNote(sender: "newsletters@email.localnews.example", displayName: "Local News", note: "Keep daily local news updates")
         let withNote = PromptBuilder.buildInstructions(rules: FilterRule.defaults, trainedExamples: [], forSender: "newsletters@email.localnews.example", senderNote: note)
-        #expect(withNote.hasPrefix("HIGHEST PRIORITY — Custom User Note"))
+        #expect(withNote.hasPrefix("You are an on-device email triage classifier"))
+        let roleIdx = withNote.range(of: "You are an on-device")!.lowerBound
+        let noteIdx = withNote.range(of: "Custom User Note for THIS sender ONLY")!.lowerBound
+        #expect(roleIdx < noteIdx)
+        #expect(withNote.contains("Never filter an email just because the note doesn't mention it"))
+        #expect(withNote.contains("Special rule for"))
         #expect(!withNote.contains("bulk/newsletter subdomains"))
+        #expect(!withNote.contains("HIGHEST PRIORITY"))
 
         let withoutNote = PromptBuilder.buildInstructions(rules: FilterRule.defaults, trainedExamples: [], forSender: "newsletters@email.localnews.example", senderNote: nil)
         #expect(withoutNote.contains("bulk/newsletter subdomains"))
@@ -344,8 +463,8 @@ struct MailFilter150Tests {
 
         let note = SenderNote(sender: "paper@news.example", displayName: "Campus Paper", note: "Keep within the past week or two")
         let instr = PromptBuilder.buildInstructions(rules: FilterRule.defaults, trainedExamples: [], forSender: "paper@news.example", nuancedDomains: ["news.example"], senderNote: note)
-        #expect(instr.contains("Received age"))
-        #expect(!instr.contains("Special rule for Nuanced Domain senders"))
+        #expect(!instr.contains("Received age"))  // R1: age limit is the explicit picker now, not prompt text
+        #expect(instr.contains("Special rule for Nuanced Domain senders"))  // S1: nuanced guard stays with a note
     }
 
     @MainActor
@@ -614,7 +733,7 @@ struct MailFilter150Tests {
         )
         await engine.handleMailKitEvent(MailKitIncomingEvent(
             messageID: "j-1", senderRaw: "offers@travel.example", subject: "Top 20",
-            recipientEmails: ["alex@example.com"], receivedAt: Date(), precomputedDecision: allowed, serverJunkFolder: "Junk"
+            recipientEmails: ["alex@example.com"], receivedAt: Date(), precomputedDecision: allowed, serverJunkFolder: "Junk", senderAuthenticated: true
         ))
 
         let rescuedRow = engine.decisions.first { $0.messageID == "j-1" }

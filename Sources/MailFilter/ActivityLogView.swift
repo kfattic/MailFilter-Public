@@ -419,6 +419,7 @@ private struct DecisionInspectorDrawer: View {
 
     @State private var mode: SenderBehaviorMode = .smartNote
     @State private var noteDraft: String = ""
+    @State private var retentionDays: Int = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -492,6 +493,31 @@ private struct DecisionInspectorDrawer: View {
                             .padding(4)
                             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+
+                        // Claude R1 (mockup A, approved 2026-12-04): explicit "Filter after" age limit.
+                        HStack(spacing: 8) {
+                            Text("Filter after:")
+                                .font(.system(size: fontSize - 2, weight: .semibold))
+                            Picker("Filter after", selection: $retentionDays) {
+                                ForEach(PromptBuilder.retentionChoices, id: \.self) { days in
+                                    Text(days == 0 ? "Off" : "\(days)").tag(days)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .fixedSize()
+                            if retentionDays > 0 {
+                                Text("days")
+                                    .font(.system(size: max(10, fontSize - 3)))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(retentionDays > 0
+                            ? "Emails older than \(retentionDays) days are queued under Move Now (never receipts, codes or mail you kept)."
+                            : "No age limit: the AI decides with your note only.")
+                            .font(.system(size: max(10, fontSize - 3.5)))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     HStack {
@@ -503,7 +529,7 @@ private struct DecisionInspectorDrawer: View {
                         Spacer()
                         Button("Save Note") {
                             Task {
-                                await engine.saveSenderBehavior(decision: decision, mode: mode, noteText: noteDraft)
+                                await engine.saveSenderBehavior(decision: decision, mode: mode, noteText: noteDraft, retentionDays: retentionDays)
                             }
                         }
                         .font(.system(size: fontSize - 1.5, weight: .semibold))
@@ -517,6 +543,7 @@ private struct DecisionInspectorDrawer: View {
         .onAppear {
             mode = engine.behaviorMode(for: decision.senderEmail)
             noteDraft = engine.senderNote(for: decision.senderEmail)?.note ?? ""
+            retentionDays = engine.senderNote(for: decision.senderEmail)?.retentionDays ?? 0
         }
     }
 }

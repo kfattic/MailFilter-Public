@@ -220,17 +220,20 @@ public struct AIClassifier: Classifying, Sendable {
         }
 
         let activeNote = PromptBuilder.matchingSenderNote(for: message.senderEmail, in: settings.senderNotes)
-        if let activeNote, let maxDays = PromptBuilder.extractRetentionDays(activeNote.note) {
+        // Claude R1: explicit "Filter after" picker only (no text guessing), after bypass/trained rules,
+        // and never for protected subjects (receipts, shipping, codes, security, replies) or replied-to threads.
+        if let activeNote, let maxDays = PromptBuilder.effectiveRetentionDays(activeNote),
+           !message.wasRepliedTo, !PromptBuilder.hasProtectedSubject(message.subject) {
             let ageDays = max(0, Int(Date().timeIntervalSince(message.receivedAt) / 86400))
             if ageDays > maxDays {
                 return ClassificationResult(
                     shouldFilter: true,
-                    matchedRule: "Custom User Note",
+                    matchedRule: "Smart Note age limit",
                     reason: "Older than \(maxDays)-day Smart Note limit (\(ageDays) days old)",
                     confidence: 95,
                     engineUsed: "AI + Note",
                     latencyMs: 0,
-                    traceNote: "Smart Note retention limit: \(maxDays)d"
+                    traceNote: "Smart Note Filter after: \(maxDays)d"
                 )
             }
         }
@@ -281,7 +284,7 @@ public struct AIClassifier: Classifying, Sendable {
                     engine: engineTag,
                     latencyMs: Self.elapsedMs(since: startTime),
                     traceNote: traceNote,
-                    hasCustomNote: activeNote != nil
+                    hasCustomNote: activeNote.map(PromptBuilder.noteHasFilterIntent) ?? false
                 )
             } catch let error as LanguageModelSession.GenerationError {
                 switch error {
@@ -315,7 +318,7 @@ public struct AIClassifier: Classifying, Sendable {
                             engine: engineTag,
                             latencyMs: Self.elapsedMs(since: startTime),
                             traceNote: traceNote.isEmpty ? "Retried with slim prompt" : traceNote,
-                            hasCustomNote: activeNote != nil
+                            hasCustomNote: activeNote.map(PromptBuilder.noteHasFilterIntent) ?? false
                         )
                     }
                     return Self.kept("Kept (prompt too long for on-device model)", latencyMs: Self.elapsedMs(since: startTime))

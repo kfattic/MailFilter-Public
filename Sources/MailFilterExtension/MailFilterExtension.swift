@@ -13,7 +13,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
     private static var askedForBody: Set<String> = []
 
     var requiredHeaders: [String] {
-        ["message-id", "list-unsubscribe", "list-unsubscribe-post", "x-apple-movetofolder", "x-apple-action"]
+        ["message-id", "list-unsubscribe", "list-unsubscribe-post", "x-apple-movetofolder", "x-apple-action", "authentication-results"]
     }
 
     func decideAction(
@@ -352,6 +352,9 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
         }
         if enriched.serverJunkFolder == nil {
             enriched.serverJunkFolder = MailKitIncomingEvent.detectServerJunkFolder(headers: message.headers)
+        }
+        if enriched.senderAuthenticated == nil {
+            enriched.senderAuthenticated = MailKitIncomingEvent.isSenderAuthenticated(headers: message.headers, senderRaw: enriched.senderRaw)
         }
         guard MailKitDropBox.writeEvent(enriched) else { return }
         DistributedNotificationCenter.default().postNotificationName(

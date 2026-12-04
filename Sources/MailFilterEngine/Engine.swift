@@ -363,7 +363,13 @@ public final class Engine {
         alwaysFilterSenders = state.settings.alwaysFilterSenders
         nuancedDomains = state.settings.nuancedDomains
         trainedExamples = state.settings.trainedExamples
-        senderNotes = state.settings.senderNotes
+        senderNotes = state.settings.senderNotes.map { note in
+            // Claude R1: one-time migration of pre-1.5.11 notes to the explicit "Filter after" value.
+            guard note.retentionDays == nil else { return note }
+            var migrated = note
+            migrated.retentionDays = PromptBuilder.migratedRetentionDays(forNoteText: note.note)
+            return migrated
+        }
         excludedContactEmails = state.settings.excludedContactEmails
         subscriptions = state.settings.subscriptions
         decisions = Array(state.decisions.prefix(2000)).map { item in
@@ -799,7 +805,7 @@ public final class Engine {
         scheduleQueuedMoveFlush(delaySeconds: 1.5)
     }
 
-    public func saveSenderBehavior(decision: FilterDecision, mode: SenderBehaviorMode, noteText: String) async {
+    public func saveSenderBehavior(decision: FilterDecision, mode: SenderBehaviorMode, noteText: String, retentionDays: Int? = nil) async {
         let cleanEmail = decision.senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let key = cleanEmail.isEmpty ? decision.senderName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : cleanEmail
         guard !key.isEmpty else { return }
@@ -814,9 +820,10 @@ public final class Engine {
                     senderNotes[idx].note = cleanedNote
                     senderNotes[idx].displayName = decision.senderName
                     senderNotes[idx].updatedAt = Date()
+                    if let retentionDays { senderNotes[idx].retentionDays = max(0, retentionDays) }
                 } else {
                     senderNotes.insert(
-                        SenderNote(sender: key, displayName: decision.senderName, note: cleanedNote),
+                        SenderNote(sender: key, displayName: decision.senderName, note: cleanedNote, retentionDays: max(0, retentionDays ?? 0)),
                         at: 0
                     )
                 }
@@ -1814,7 +1821,7 @@ public final class Engine {
         }
     }
 
-    private func sweepAgedSmartNoteDecisions() async {
+    func sweepAgedSmartNoteDecisions() async {
         guard !dryRun else { return }
         let now = Date()
         if let lastSweep = lastAgeSweepDate, now.timeIntervalSince(lastSweep) < 12 * 3600 {
@@ -1822,54 +1829,34 @@ public final class Engine {
         }
         lastAgeSweepDate = now
 
-        let retentionNotes = senderNotes.filter { PromptBuilder.mentionsRetentionAge($0.note) }
+        // Claude R1: deterministic, no AI call. Only rows MailFilter kept on its own (never ones the user
+        // clicked Keep on), older than the note's explicit "Filter after" days, and not receipts/codes/replies.
+        // They go to Move Now for the user to confirm; nothing moves by itself.
+        let retentionNotes = senderNotes.filter { PromptBuilder.effectiveRetentionDays($0) != nil }
         guard !retentionNotes.isEmpty else { return }
 
-        let sevenDays: TimeInterval = 7 * 86400
-        let candidates = decisions.filter { d in
-            d.status == .kept
-                && now.timeIntervalSince(d.receivedAt) >= sevenDays
-                && PromptBuilder.matchingSenderNote(for: d.senderEmail, in: retentionNotes) != nil
-        }.prefix(10)
-        guard !candidates.isEmpty else { return }
-
-        let settingsSnapshot = currentSettings()
         var queuedAny = false
-        for candidate in candidates {
-            let msg = IncomingMessage(
-                messageID: candidate.messageID,
-                accountName: candidate.accountName,
-                senderRaw: candidate.senderName.isEmpty ? candidate.senderEmail : "\(candidate.senderName) <\(candidate.senderEmail)>",
-                senderName: candidate.senderName,
-                senderEmail: candidate.senderEmail,
-                subject: candidate.subject,
-                snippet: "",
-                receivedAt: candidate.receivedAt,
-                wasRepliedTo: false
-            )
-            do {
-                let result = try await classifier.classify(message: msg, settings: settingsSnapshot)
-                if result.shouldFilter, let idx = decisions.firstIndex(where: { $0.id == candidate.id }) {
-                    decisions[idx].status = .wouldMove
-                    decisions[idx].matchedRule = result.matchedRule
-                    decisions[idx].reason = result.reason
-                    decisions[idx].confidence = result.confidence
-                    decisions[idx].latencyMs = result.latencyMs
-                    decisions[idx].engineUsed = result.engineUsed
-                    decisions[idx].notFoundInInbox = nil
-                    decisions[idx].autoMoveAttempts = 1
-                    decisions[idx].autoMoveFirstTry = now
-                    decisions[idx].decisionNote = "Aged out per Smart Note"
-                    queuedAny = true
-                    store.appendLog("AGE   [\(candidate.accountTag)] \(candidate.logRef) aged out per Smart Note")
-                }
-            } catch {
-                continue
-            }
+        for idx in decisions.indices {
+            let d = decisions[idx]
+            guard d.status == .kept, !d.isUserOverridden, d.userOverride != true,
+                  !PromptBuilder.hasProtectedSubject(d.subject),
+                  let note = PromptBuilder.matchingSenderNote(for: d.senderEmail, in: retentionNotes),
+                  let days = PromptBuilder.effectiveRetentionDays(note),
+                  now.timeIntervalSince(d.receivedAt) >= TimeInterval(days) * 86400 else { continue }
+            let ageDays = Int(now.timeIntervalSince(d.receivedAt) / 86400)
+            decisions[idx].status = .wouldMove
+            decisions[idx].matchedRule = "Smart Note age limit"
+            decisions[idx].reason = "Older than \(days)-day Smart Note limit (\(ageDays) days old)"
+            decisions[idx].userOverride = nil
+            decisions[idx].autoMoveAttempts = nil
+            decisions[idx].autoMoveFirstTry = nil
+            decisions[idx].notFoundInInbox = nil
+            decisions[idx].decisionNote = "Aged out per Smart Note — confirm with Move Now"
+            queuedAny = true
+            store.appendLog("AGE   [\(d.accountTag)] \(d.logRef) queued for Move Now per Smart Note (\(days)d)")
         }
         if queuedAny {
             persistState()
-            scheduleQueuedMoveFlush(delaySeconds: 1.5)
         }
     }
 
@@ -1883,13 +1870,19 @@ public final class Engine {
         let settingsSnapshot = currentSettings()
         let emailLow = decision.senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let domainLow = emailLow.split(separator: "@").last.map(String.init) ?? ""
-        let isExplicitAlwaysAllow = decision.reason.hasPrefix("Always Allow")
+        // Claude J1: the server junked this, often because the From address is forged. Rescue only an
+        // exact-address Always Allow entry on mail the receiving server authenticated; otherwise label only.
+        let exactAddressAllowed = !emailLow.isEmpty && settingsSnapshot.alwaysAllow.contains { entry in
+            entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == emailLow
+        }
+        let anyAllowMatch = exactAddressAllowed || decision.reason.hasPrefix("Always Allow")
             || settingsSnapshot.alwaysAllow.contains { entry in
                 let e = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                return !e.isEmpty && (e == emailLow || (!domainLow.isEmpty && (e == domainLow || e == "@\(domainLow)")))
+                return !e.isEmpty && !domainLow.isEmpty && (e == domainLow || e == "@\(domainLow)")
             }
+        let isVerifiedRescue = exactAddressAllowed && event.senderAuthenticated == true
 
-        if isExplicitAlwaysAllow {
+        if isVerifiedRescue {
             decisions[idx].destinationFolder = serverJunk
             if mailBridge.isMailRunning() {
                 do {
@@ -1925,9 +1918,14 @@ public final class Engine {
             store.appendLog("RESCUE-DEFER [\(decision.accountTag)] \(decision.logRef) \(serverJunk) -> INBOX")
         } else {
             decisions[idx].destinationFolder = serverJunk
-            let prefix = "In \(serverJunk) (server filter) · "
+            let prefix = anyAllowMatch
+                ? "In \(serverJunk) (server filter) · Always Allow sender, not verified · "
+                : "In \(serverJunk) (server filter) · "
             if !decisions[idx].reason.hasPrefix(prefix) {
                 decisions[idx].reason = prefix + decisions[idx].reason
+            }
+            if anyAllowMatch {
+                store.appendLog("RESCUE-SKIP [\(decision.accountTag)] \(decision.logRef) left in \(serverJunk): \(exactAddressAllowed ? "not authenticated" : "domain-only Always Allow")")
             }
             schedulePersistState()
         }

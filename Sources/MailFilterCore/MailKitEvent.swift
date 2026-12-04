@@ -219,6 +219,8 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
     public var precomputedDecision: FilterDecision?
     public var unsubscribeInfo: UnsubscribeInfo?
     public var serverJunkFolder: String?
+    /// Claude J1: true only when the receiving server's Authentication-Results show DMARC (or aligned DKIM) pass for the From domain.
+    public var senderAuthenticated: Bool?
 
     public init(
         messageID: String,
@@ -229,7 +231,8 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
         snippet: String? = nil,
         precomputedDecision: FilterDecision? = nil,
         unsubscribeInfo: UnsubscribeInfo? = nil,
-        serverJunkFolder: String? = nil
+        serverJunkFolder: String? = nil,
+        senderAuthenticated: Bool? = nil
     ) {
         self.messageID = Self.normalizeMessageID(messageID)
         self.senderRaw = senderRaw
@@ -240,6 +243,35 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
         self.precomputedDecision = precomputedDecision
         self.unsubscribeInfo = unsubscribeInfo
         self.serverJunkFolder = serverJunkFolder
+        self.senderAuthenticated = senderAuthenticated
+    }
+
+    /// Claude J1: reads only the topmost Authentication-Results header (added by the receiving server; lower ones
+    /// can be forged by the sender). Passes on `dmarc=pass` aligned to the From domain, or `dkim=pass` signed by it.
+    public static func isSenderAuthenticated(headers: [String: [String]]?, senderRaw: String) -> Bool {
+        guard let headers else { return false }
+        let fromDomain = SenderParser.parse(senderRaw).email.split(separator: "@").last.map { $0.lowercased() } ?? ""
+        guard !fromDomain.isEmpty else { return false }
+        guard let top = headers.first(where: { $0.key.caseInsensitiveCompare("authentication-results") == .orderedSame })?
+            .value.first?.lowercased() else { return false }
+        let clauses = top.components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        func props(_ clause: String) -> [String: String] {
+            var out: [String: String] = [:]
+            for token in clause.components(separatedBy: .whitespacesAndNewlines) {
+                let kv = token.split(separator: "=", maxSplits: 1).map(String.init)
+                if kv.count == 2 { out[kv[0]] = kv[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"();,@")) }
+            }
+            return out
+        }
+        for clause in clauses {
+            let p = props(clause)
+            if p["dmarc"] == "pass", let from = p["header.from"], from == fromDomain { return true }
+            if p["dkim"] == "pass" {
+                if let d = p["header.d"], d == fromDomain { return true }
+                if let i = p["header.i"], i.hasSuffix(fromDomain) && (i == fromDomain || i.hasSuffix("." + fromDomain) || i.hasSuffix("@" + fromDomain)) { return true }
+            }
+        }
+        return false
     }
 
     public static func detectServerJunkFolder(headers: [String: [String]]?) -> String? {

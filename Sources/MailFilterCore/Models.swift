@@ -99,6 +99,9 @@ public struct SenderNote: Codable, Equatable, Identifiable, Sendable {
     public var note: String
     public var createdAt: Date
     public var updatedAt: Date
+    /// Claude R1: explicit "Filter after" age limit in days, set by the picker. 0 = Off.
+    /// nil = saved before 1.5.11; migrated once at load from the old text parse.
+    public var retentionDays: Int?
 
     public init(
         id: UUID = UUID(),
@@ -106,7 +109,8 @@ public struct SenderNote: Codable, Equatable, Identifiable, Sendable {
         displayName: String = "",
         note: String,
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        retentionDays: Int? = nil
     ) {
         self.id = id
         self.sender = sender
@@ -114,6 +118,7 @@ public struct SenderNote: Codable, Equatable, Identifiable, Sendable {
         self.note = note
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.retentionDays = retentionDays
     }
 }
 
