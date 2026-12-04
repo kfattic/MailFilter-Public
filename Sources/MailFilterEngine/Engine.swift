@@ -238,10 +238,9 @@ public final class Engine {
         let ok = await KnownSenders.requestContactsAccessIfNeeded()
         guard ok else { return [] }
         let entries = KnownSenders.contactEntries()
-        // 1.5.16: anyone you've emailed is a real correspondent, never "suspect".
-        let sent = Set(((try? await mailBridge.fetchSentRecipients(limit: 500)) ?? [])
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-        return await ContactAuditor.audit(entries: entries, sentTo: sent) { done, total in
+        // 1.5.18: no Sent-mailbox lookup here — reading 500 sent messages one Apple event at a time
+        // kept Mail at 100% CPU for minutes and blocked the audit (and scans) behind it.
+        return await ContactAuditor.audit(entries: entries) { done, total in
             Task { @MainActor in
                 onProgress(done, total)
             }
