@@ -82,6 +82,15 @@ public final class Engine {
     public var decisions: [FilterDecision] = [] {
         didSet { recomputeCounts() }
     }
+    /// 1.5.15 Junk check: wanted mail found in the server's Junk folder (nothing moves until Rescue).
+    public private(set) var junkFindings: [FilterDecision] = []
+    /// 1.5.15 Junk check: junk-looking Junk emails left alone in the last check.
+    public private(set) var junkLeftAloneCount: Int = 0
+    /// 1.5.15 Junk check: earliest window start used in the last check (for the banner).
+    public private(set) var junkCheckedSince: Date?
+    private var junkLastCheck: [String: Date] = [:]
+    private var checkedJunkOrder: [String] = []
+    private var checkedJunkIDs: Set<String> = []
 
     public private(set) var todayFilteredDecisions: [FilterDecision] = []
     public private(set) var todayTotalCount: Int = 0
@@ -384,6 +393,10 @@ public final class Engine {
         seenOrder = state.seenMessageIDs
         seenMessageIDs = Set(state.seenMessageIDs)
         lastScanDate = state.lastScanDate
+        junkFindings = state.junkFindings ?? []
+        junkLastCheck = state.junkLastCheck ?? [:]
+        checkedJunkOrder = state.checkedJunkIDs ?? []
+        checkedJunkIDs = Set(checkedJunkOrder)
         recomputeCounts()
     }
 
@@ -695,6 +708,7 @@ public final class Engine {
         }
 
         lastScanDate = Date()
+        await checkJunkFolders(settings: settingsSnapshot)
         await sweepAgedSmartNoteDecisions()
         persistState()
 
@@ -709,6 +723,158 @@ public final class Engine {
         }
 
         outcome = "checked \(newlyScored), \(movedOrWouldMove) \(dryRun ? "would move" : "moved")\(hadAccountError ? ", with account errors" : "")"
+    }
+
+    // MARK: - 1.5.15 Junk check
+
+    /// Reads each account's server Junk folder since the last check (minus 1 day, max 30 days) and runs the
+    /// same rules + AI as the Inbox. Wanted mail is listed in `junkFindings`; nothing is moved or deleted.
+    func checkJunkFolders(settings: FilterSettings) async {
+        let now = Date()
+        var earliest: Date?
+        var leftAlone = 0
+        for account in settings.accounts where account.enabled {
+            guard let junk = JunkCheck.junkFolder(for: account) else { continue }
+            let since = JunkCheck.windowStart(lastCheck: junkLastCheck[account.id], now: now)
+            earliest = min(earliest ?? since, since)
+            statusLine = "Checking \(account.shortTag) \(junk)…"
+            let headers: [IncomingMessage]
+            do {
+                headers = try await mailBridge.fetchRecentHeaders(accountName: account.id, mailboxName: junk, maxCount: 200, since: since)
+            } catch {
+                store.appendLog("WARN  junk check [\(account.shortTag)]: \(error.localizedDescription)")
+                continue
+            }
+            let filedByUs = Set(decisions.filter { $0.accountName == account.id && $0.status == .moved }.map(\.messageID))
+            let listed = Set(junkFindings.map(\.messageID))
+            let pending = headers.filter {
+                !checkedJunkIDs.contains($0.messageID) && !filedByUs.contains($0.messageID) && !listed.contains($0.messageID)
+            }
+            let batch = Array(pending.prefix(JunkCheck.perScanLimit))
+            let needBody = batch.filter {
+                PromptBuilder.shouldBypass(message: $0, settings: settings) == nil &&
+                    PromptBuilder.shouldAutoFilter(message: $0, settings: settings) == nil
+            }.map(\.messageID)
+            if !needBody.isEmpty && aiAvailable {
+                classifier.prewarm(settings: settings)
+            }
+            var bodies: [String: String] = [:]
+            var chunkStart = 0
+            while chunkStart < needBody.count {
+                let chunk = Array(needBody[chunkStart..<min(chunkStart + 25, needBody.count)])
+                let got = (try? await mailBridge.fetchMessageSnippets(messageIDs: chunk, accountName: account.id, mailboxName: junk)) ?? [:]
+                bodies.merge(got) { a, _ in a }
+                chunkStart += 25
+            }
+            var found = 0
+            var allDone = batch.count == pending.count
+            for (index, var msg) in batch.enumerated() {
+                statusLine = "Checking \(junk) \(index + 1)/\(batch.count) (\(account.shortTag))…"
+                if let body = bodies[msg.messageID] { msg.snippet = body }
+                let result: ClassificationResult
+                do {
+                    result = try await classifier.classify(message: msg, settings: settings)
+                } catch {
+                    allDone = false
+                    continue
+                }
+                markJunkChecked(msg.messageID)
+                if result.shouldFilter {
+                    leftAlone += 1
+                    continue
+                }
+                found += 1
+                junkFindings.insert(FilterDecision(
+                    messageID: msg.messageID,
+                    accountName: account.id,
+                    accountTag: account.shortTag,
+                    senderName: msg.senderName,
+                    senderEmail: msg.senderEmail,
+                    subject: msg.subject,
+                    receivedAt: msg.receivedAt,
+                    status: .kept,
+                    matchedRule: result.matchedRule,
+                    reason: result.reason,
+                    confidence: result.confidence,
+                    destinationFolder: junk,
+                    engineUsed: result.engineUsed,
+                    latencyMs: result.latencyMs,
+                    decisionNote: "Found in \(junk)",
+                    usedNuancedContext: PromptBuilder.isNuancedSender(msg.senderEmail, settings: settings)
+                ), at: 0)
+            }
+            if allDone { junkLastCheck[account.id] = now }
+            if !batch.isEmpty {
+                store.appendLog("JUNK  [\(account.shortTag)] checked \(batch.count) in \(junk) since \(ISO8601DateFormatter().string(from: since)) · wanted \(found)\(allDone ? "" : " · more next scan")")
+            }
+        }
+        junkLeftAloneCount = leftAlone
+        junkCheckedSince = earliest
+        junkFindings.sort { $0.receivedAt > $1.receivedAt }
+        schedulePersistState()
+    }
+
+    private func markJunkChecked(_ id: String) {
+        guard checkedJunkIDs.insert(id).inserted else { return }
+        checkedJunkOrder.append(id)
+        if checkedJunkOrder.count > 3000 {
+            let drop = checkedJunkOrder.count - 3000
+            for old in checkedJunkOrder.prefix(drop) { checkedJunkIDs.remove(old) }
+            checkedJunkOrder.removeFirst(drop)
+        }
+    }
+
+    /// Move a Junk finding to the Inbox (tells the server the sender is OK) and record it as a Keep.
+    public func rescueFromJunk(_ finding: FilterDecision) async {
+        guard junkFindings.contains(where: { $0.id == finding.id }) else { return }
+        do {
+            try await mailBridge.moveMessage(
+                messageID: finding.messageID,
+                accountName: finding.accountName,
+                fromMailbox: finding.destinationFolder,
+                toMailbox: "INBOX",
+                scanWindow: 250,
+                timeoutSeconds: 25
+            )
+        } catch {
+            store.appendLog("WARN  rescue [\(finding.accountTag)] \(finding.logRef): \(error.localizedDescription)")
+            setAlert(AppAlert.friendly(accountTag: finding.accountTag, rawError: error.localizedDescription))
+            return
+        }
+        junkFindings.removeAll { $0.id == finding.id }
+        var kept = finding
+        kept.status = .kept
+        kept.userOverride = true
+        kept.reason = "Rescued from \(finding.destinationFolder) by you"
+        upsertDecision(kept)
+        markSeen(finding.messageID)
+        let senderKey = finding.senderEmail.isEmpty ? finding.senderName : finding.senderEmail
+        trainedExamples.insert(TrainedExample(sender: senderKey, subject: finding.subject, verdict: .keep), at: 0)
+        let clean = finding.senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !clean.isEmpty {
+            alwaysFilterSenders.removeAll { $0.caseInsensitiveCompare(clean) == .orderedSame }
+        }
+        store.appendLog("RESCUE [\(finding.accountTag)] \(finding.logRef) \(finding.destinationFolder) -> INBOX (by you)")
+        statusLine = "Rescued 1 from \(finding.destinationFolder) (\(finding.accountTag))"
+        persistState()
+    }
+
+    /// Leave a Junk finding where it is and record it as a Filter example.
+    public func leaveInJunk(_ finding: FilterDecision) {
+        guard junkFindings.contains(where: { $0.id == finding.id }) else { return }
+        junkFindings.removeAll { $0.id == finding.id }
+        let senderKey = finding.senderEmail.isEmpty ? finding.senderName : finding.senderEmail
+        trainedExamples.insert(TrainedExample(sender: senderKey, subject: finding.subject, verdict: .filter), at: 0)
+        store.appendLog("JUNK  [\(finding.accountTag)] \(finding.logRef) left in \(finding.destinationFolder) (by you)")
+        persistState()
+    }
+
+    public func rescueAllFromJunk() async {
+        for finding in junkFindings { await rescueFromJunk(finding) }
+    }
+
+    public func leaveAllInJunk() {
+        for finding in junkFindings { leaveInJunk(finding) }
     }
 
     public func keepInInbox(_ decision: FilterDecision, alsoAllowSender: Bool = false) async {
@@ -1504,7 +1670,10 @@ public final class Engine {
             settings: settings,
             decisions: decisions,
             seenMessageIDs: seenOrder,
-            lastScanDate: lastScanDate
+            lastScanDate: lastScanDate,
+            junkFindings: junkFindings,
+            junkLastCheck: junkLastCheck,
+            checkedJunkIDs: checkedJunkOrder
         )
         store.saveAsync(state)
         syncExtensionConfig(with: settings)

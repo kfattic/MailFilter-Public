@@ -164,9 +164,31 @@ struct ActivityLogView: View {
                 .background(Color.orange.opacity(0.1))
             }
 
+            if !engine.junkFindings.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "lifepreserver.fill")
+                        .foregroundStyle(.green)
+                    Text(junkBannerText)
+                        .font(.system(size: fontSize - 1, weight: .medium))
+                    Spacer()
+                    Button("Leave All") { engine.leaveAllInJunk() }
+                        .font(.system(size: fontSize - 1))
+                        .buttonStyle(.bordered)
+                    Button("Rescue All (\(engine.junkFindings.count))") {
+                        Task { await engine.rescueAllFromJunk() }
+                    }
+                    .font(.system(size: fontSize - 1, weight: .semibold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.green.opacity(0.09))
+            }
+
             Divider()
 
-            if filteredDecisions.isEmpty {
+            if filteredDecisions.isEmpty && engine.junkFindings.isEmpty {
                 ContentUnavailableView(
                     "No Messages Scored Yet",
                     systemImage: "tray",
@@ -177,6 +199,15 @@ struct ActivityLogView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
+                        if !engine.junkFindings.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Found in Junk")
+                                    .font(.system(size: fontSize, weight: .bold))
+                                ForEach(engine.junkFindings) { finding in
+                                    JunkFindingRow(finding: finding, fontSize: fontSize)
+                                }
+                            }
+                        }
                         ForEach(groupedDays) { group in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -243,6 +274,73 @@ struct ActivityLogView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+private extension ActivityLogView {
+    var junkBannerText: String {
+        let n = engine.junkFindings.count
+        var text = "\(n) wanted email\(n == 1 ? "" : "s") found in Junk"
+        var extras: [String] = []
+        if let since = engine.junkCheckedSince {
+            extras.append("checked since \(since.formatted(date: .abbreviated, time: .shortened))")
+        }
+        if engine.junkLeftAloneCount > 0 {
+            extras.append("\(engine.junkLeftAloneCount) junk emails left alone")
+        }
+        if !extras.isEmpty { text += " (" + extras.joined(separator: " · ") + ")" }
+        return text
+    }
+}
+
+/// 1.5.15: one wanted email found in the server's Junk folder.
+private struct JunkFindingRow: View {
+    @Environment(Engine.self) private var engine
+    let finding: FilterDecision
+    let fontSize: Double
+    @State private var working = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text("Found in Junk")
+                .font(.system(size: fontSize - 3, weight: .bold))
+                .foregroundStyle(.green)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.green.opacity(0.15)))
+                .frame(width: 112)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(finding.senderName.isEmpty ? finding.senderEmail : finding.senderName) · \(finding.subject)")
+                    .font(.system(size: fontSize - 1, weight: .semibold))
+                    .lineLimit(1)
+                Text("\(finding.senderEmail) · \(finding.accountTag) \(finding.destinationFolder) · \(finding.receivedAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.system(size: fontSize - 2))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text("\(finding.reason) (\(finding.engineUsed ?? "AI") · \(finding.confidence)%)")
+                    .font(.system(size: fontSize - 2))
+                    .lineLimit(2)
+            }
+            Spacer()
+            Button("Leave in Junk") { engine.leaveInJunk(finding) }
+                .font(.system(size: fontSize - 2))
+                .buttonStyle(.bordered)
+                .disabled(working)
+            Button(working ? "Rescuing…" : "Rescue to Inbox") {
+                working = true
+                Task {
+                    await engine.rescueFromJunk(finding)
+                    working = false
+                }
+            }
+            .font(.system(size: fontSize - 2, weight: .semibold))
+            .buttonStyle(.borderedProminent)
+            .tint(.green)
+            .disabled(working)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.green.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.green.opacity(0.45)))
     }
 }
 

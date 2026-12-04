@@ -496,16 +496,54 @@ public struct PersistedState: Codable, Equatable, Sendable {
     public var decisions: [FilterDecision]
     public var seenMessageIDs: [String]
     public var lastScanDate: Date?
+    /// 1.5.15 Junk check: wanted mail found in the server's Junk folder, waiting for Rescue / Leave.
+    public var junkFindings: [FilterDecision]?
+    /// 1.5.15 Junk check: last completed check per account id.
+    public var junkLastCheck: [String: Date]?
+    /// 1.5.15 Junk check: Junk message ids already classified (each is checked once).
+    public var checkedJunkIDs: [String]?
 
     public init(
         settings: FilterSettings = FilterSettings(),
         decisions: [FilterDecision] = [],
         seenMessageIDs: [String] = [],
-        lastScanDate: Date? = nil
+        lastScanDate: Date? = nil,
+        junkFindings: [FilterDecision]? = nil,
+        junkLastCheck: [String: Date]? = nil,
+        checkedJunkIDs: [String]? = nil
     ) {
         self.settings = settings
         self.decisions = decisions
         self.seenMessageIDs = seenMessageIDs
         self.lastScanDate = lastScanDate
+        self.junkFindings = junkFindings
+        self.junkLastCheck = junkLastCheck
+        self.checkedJunkIDs = checkedJunkIDs
+    }
+}
+
+/// 1.5.15: which Junk mail to check on each scan.
+public enum JunkCheck {
+    /// iCloud deletes Junk after 30 days, so never look further back than that.
+    public static let maxDays = 30
+    /// Re-check a day of overlap in case the server files mail late.
+    public static let overlapDays = 1
+    /// Most Junk emails classified per account per scan (the rest wait for the next scan).
+    public static let perScanLimit = 40
+
+    public static func windowStart(lastCheck: Date?, now: Date = Date()) -> Date {
+        let floor = now.addingTimeInterval(-Double(maxDays) * 86_400)
+        guard let lastCheck else { return floor }
+        return max(floor, lastCheck.addingTimeInterval(-Double(overlapDays) * 86_400))
+    }
+
+    /// The account's server Junk mailbox ("Junk", "Junk Email", "Spam"), if Mail reported one.
+    public static func junkFolder(for account: AccountConfig) -> String? {
+        for preferred in ["Junk", "Junk Email", "Spam"] {
+            if let hit = account.availableFolders.first(where: { $0.caseInsensitiveCompare(preferred) == .orderedSame }) {
+                return hit
+            }
+        }
+        return nil
     }
 }

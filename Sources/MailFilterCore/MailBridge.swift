@@ -26,6 +26,10 @@ public protocol MailBridging: Sendable {
     ) async throws -> [IncomingMessage]
     func fetchMessageSnippetResult(messageID: String, accountName: String) async -> MailBridge.SnippetResult
     func fetchMessageSnippets(messageIDs: [String], accountName: String) async throws -> [String: String]
+    /// 1.5.15 Junk check: newest headers of any mailbox, received on/after `since`.
+    func fetchRecentHeaders(accountName: String, mailboxName: String, maxCount: Int, since: Date) async throws -> [IncomingMessage]
+    /// 1.5.15 Junk check: batch bodies from any mailbox.
+    func fetchMessageSnippets(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String]
     func moveMessage(
         messageID: String,
         accountName: String,
@@ -50,6 +54,8 @@ public protocol MailBridging: Sendable {
 public extension MailBridging {
     /// Default: no batch support, so callers fall back to per-message `fetchMessageSnippetResult`.
     func fetchMessageSnippets(messageIDs: [String], accountName: String) async throws -> [String: String] { [:] }
+    func fetchRecentHeaders(accountName: String, mailboxName: String, maxCount: Int, since: Date) async throws -> [IncomingMessage] { [] }
+    func fetchMessageSnippets(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String] { [:] }
 }
 
 public struct MailBridge: MailBridging, Sendable {
@@ -166,12 +172,34 @@ public struct MailBridge: MailBridging, Sendable {
         return accounts
     }
 
+    /// AppleScript that sets `targetBox` to the account's INBOX (default) or a named mailbox.
+    static func mailboxLookupLines(_ mailboxName: String) -> String {
+        if mailboxName.caseInsensitiveCompare("INBOX") == .orderedSame {
+            return """
+            try
+                set targetBox to mailbox "INBOX" of acct
+            on error
+                try
+                    set targetBox to mailbox "Inbox" of acct
+                end try
+            end try
+            """
+        }
+        return """
+        try
+            set targetBox to mailbox "\(escapeAppleScriptString(mailboxName))" of acct
+        end try
+        """
+    }
+
     public static func fetchRecentInboxHeadersScript(
         accountName: String,
         maxCount: Int,
-        skipIDs: [String] = []
+        skipIDs: [String] = [],
+        mailboxName: String = "INBOX"
     ) -> String {
         let safeAcct = escapeAppleScriptString(accountName)
+        let mailboxLookup = mailboxLookupLines(mailboxName)
         let cap = max(1, min(maxCount, 200))
         let skipList = skipIDs.prefix(50)
             .map { "\"\(escapeAppleScriptString($0))\"" }
@@ -188,13 +216,7 @@ public struct MailBridge: MailBridging, Sendable {
             tell application "Mail"
                 set acct to account "\(safeAcct)"
                 set targetBox to missing value
-                try
-                    set targetBox to mailbox "INBOX" of acct
-                on error
-                    try
-                        set targetBox to mailbox "Inbox" of acct
-                    end try
-                end try
+                \(mailboxLookup)
                 if targetBox is missing value then return ""
                 set totalMsgs to count of messages of targetBox
                 if totalMsgs is 0 then return ""
@@ -502,8 +524,9 @@ public struct MailBridge: MailBridging, Sendable {
 
     /// One AppleScript round-trip (Claude #14) that reads the newest 250 ids once and returns
     /// `id<US>body` records joined by RS for up to 25 wanted message ids.
-    public static func fetchMessageSnippetsScript(messageIDs: [String], accountName: String, maxChars: Int = 700) -> String {
+    public static func fetchMessageSnippetsScript(messageIDs: [String], accountName: String, maxChars: Int = 700, mailboxName: String = "INBOX") -> String {
         let safeAcct = escapeAppleScriptString(accountName)
+        let mailboxLookup = mailboxLookupLines(mailboxName)
         let wanted = messageIDs.prefix(25).map { "\"\(escapeAppleScriptString($0))\"" }.joined(separator: ", ")
         return """
         if application "Mail" is not running then return ""
@@ -515,13 +538,7 @@ public struct MailBridge: MailBridging, Sendable {
             tell application "Mail"
                 set acct to account "\(safeAcct)"
                 set targetBox to missing value
-                try
-                    set targetBox to mailbox "INBOX" of acct
-                on error
-                    try
-                        set targetBox to mailbox "Inbox" of acct
-                    end try
-                end try
+                \(mailboxLookup)
                 if targetBox is missing value then return ""
                 set totalMsgs to count of messages of targetBox
                 if totalMsgs is 0 then return ""
@@ -581,11 +598,23 @@ public struct MailBridge: MailBridging, Sendable {
         """
     }
 
-    /// messageID -> snippet (whitespace-collapsed, <= 700 chars). Missing keys = not found.
+    /// 1.5.15 Junk check: newest headers of a named mailbox received on/after `since`.
+    public func fetchRecentHeaders(accountName: String, mailboxName: String, maxCount: Int, since: Date) async throws -> [IncomingMessage] {
+        guard Self.isMailRunning() else { throw MailBridgeError.mailNotRunning }
+        let script = Self.fetchRecentInboxHeadersScript(accountName: accountName, maxCount: maxCount, mailboxName: mailboxName)
+        let raw = try await runAppleScript(script)
+        return Self.parseHeaderRecords(raw, accountName: accountName, cutoffDate: since)
+    }
+
     public func fetchMessageSnippets(messageIDs: [String], accountName: String) async throws -> [String: String] {
+        try await fetchMessageSnippets(messageIDs: messageIDs, accountName: accountName, mailboxName: "INBOX")
+    }
+
+    /// messageID -> snippet (whitespace-collapsed, <= 700 chars). Missing keys = not found.
+    public func fetchMessageSnippets(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String] {
         guard !messageIDs.isEmpty else { return [:] }
         guard Self.isMailRunning() else { throw MailBridgeError.mailNotRunning }
-        let raw = try await runAppleScript(Self.fetchMessageSnippetsScript(messageIDs: messageIDs, accountName: accountName))
+        let raw = try await runAppleScript(Self.fetchMessageSnippetsScript(messageIDs: messageIDs, accountName: accountName, mailboxName: mailboxName))
         var out: [String: String] = [:]
         for rec in raw.components(separatedBy: Self.recordSeparator) {
             let parts = rec.components(separatedBy: Self.unitSeparator)

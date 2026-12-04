@@ -34,6 +34,17 @@ final class RecordingBridge150: MailBridging, @unchecked Sendable {
     }
     func openMessage(messageID: String, accountName: String, mailboxName: String) async throws {}
     func fetchSentRecipients(limit: Int) async throws -> [String] { [] }
+    // 1.5.15 Junk check
+    var junkToReturn: [IncomingMessage] = []
+    var junkFetches: [(String, Date)] = []
+    var movesFrom: [(String, String, String)] = []
+    func fetchRecentHeaders(accountName: String, mailboxName: String, maxCount: Int, since: Date) async throws -> [IncomingMessage] {
+        lock.lock(); junkFetches.append((mailboxName, since)); lock.unlock()
+        return junkToReturn.filter { $0.accountName == accountName && $0.receivedAt >= since }
+    }
+    func fetchMessageSnippets(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String] {
+        Dictionary(uniqueKeysWithValues: messageIDs.map { ($0, "Junk body for \($0)") })
+    }
 }
 
 final class PrewarmCounter: @unchecked Sendable {
@@ -304,6 +315,68 @@ struct MailFilter150Tests {
         #expect(prewarms.count == (engine.aiAvailable ? 1 : 0))
         #expect(engine.decisions.count == 3)
         #expect(engine.decisions.allSatisfy { $0.reason.hasPrefix("Kept: Batch body for batch-") })
+    }
+
+    @Test("1.5.15 Junk check window: since last check minus 1 day, max 30 days; junk folder lookup")
+    func junkCheckWindow() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let day = 86_400.0
+        #expect(JunkCheck.windowStart(lastCheck: nil, now: now) == now.addingTimeInterval(-30 * day))
+        #expect(JunkCheck.windowStart(lastCheck: now.addingTimeInterval(-4 * day), now: now) == now.addingTimeInterval(-5 * day))
+        #expect(JunkCheck.windowStart(lastCheck: now.addingTimeInterval(-60 * day), now: now) == now.addingTimeInterval(-30 * day))
+        let icloud = AccountConfig(id: "iCloud", displayName: "iCloud", emailHint: "", enabled: true, destinationFolder: "Archive", availableFolders: ["SpamMail", "Archive", "INBOX", "Junk"])
+        let work = AccountConfig(id: "Work", displayName: "Work", emailHint: "", enabled: true, destinationFolder: "Junk Email", availableFolders: ["Inbox", "Junk Email"])
+        let none = AccountConfig(id: "X", displayName: "X", emailHint: "", enabled: true, destinationFolder: "Filtered", availableFolders: ["INBOX"])
+        #expect(JunkCheck.junkFolder(for: icloud) == "Junk")
+        #expect(JunkCheck.junkFolder(for: work) == "Junk Email")
+        #expect(JunkCheck.junkFolder(for: none) == nil)
+    }
+
+    @MainActor
+    @Test("1.5.15 Junk check lists wanted mail only, checks each once, skips mail MailFilter filed; Rescue moves to INBOX")
+    func junkCheckFindsAndRescues() async {
+        let bridge = RecordingBridge150()
+        func junkMsg(_ id: String, _ sender: String, daysAgo: Double) -> IncomingMessage {
+            IncomingMessage(messageID: id, accountName: "iCloud", senderRaw: sender, senderName: "", senderEmail: sender,
+                            subject: "Subject \(id)", snippet: "", receivedAt: Date().addingTimeInterval(-daysAgo * 86_400), wasRepliedTo: false)
+        }
+        bridge.junkToReturn = [
+            junkMsg("j-friend", "friend@example.com", daysAgo: 1),
+            junkMsg("j-spam", "spam@junk.example", daysAgo: 2),
+            junkMsg("j-ours", "promo@shop.example", daysAgo: 1),
+            junkMsg("j-old", "friend@example.com", daysAgo: 45),
+        ]
+        let engine = Engine(
+            store: FilterStore(baseDirectory: tempDir150("mf-junk")),
+            mailBridge: bridge,
+            classifier: RecordingClassifier150()
+        )
+        engine.accounts = [AccountConfig(id: "iCloud", displayName: "iCloud", emailHint: "me@icloud.com", enabled: true, destinationFolder: "Archive", availableFolders: ["Archive", "Junk"])]
+        engine.ollamaFallbackEnabled = true
+        engine.dryRun = false
+        engine.alwaysFilterSenders = ["spam@junk.example"]
+        engine.decisions = [FilterDecision(messageID: "j-ours", accountName: "iCloud", accountTag: "iCloud", senderName: "", senderEmail: "promo@shop.example",
+                                           subject: "Sale", receivedAt: Date(), status: .moved, matchedRule: nil, reason: "promo", confidence: 90,
+                                           destinationFolder: "Junk", engineUsed: "AI", latencyMs: 0)]
+
+        await engine.scanNow(manual: true)
+        #expect(bridge.junkFetches.first?.0 == "Junk")
+        #expect(engine.junkFindings.map(\.messageID) == ["j-friend"])
+        #expect(engine.junkLeftAloneCount == 1)
+
+        await engine.scanNow(manual: true)
+        #expect(engine.junkFindings.count == 1)
+        #expect(bridge.junkFetches.count == 2)
+        let secondSince = bridge.junkFetches[1].1
+        #expect(secondSince > Date().addingTimeInterval(-2 * 86_400))
+
+        let movesBefore = bridge.moveCalls
+        await engine.rescueFromJunk(engine.junkFindings[0])
+        #expect(bridge.moveCalls == movesBefore + 1)
+        #expect(engine.junkFindings.isEmpty)
+        #expect(engine.decisions.contains { $0.messageID == "j-friend" && $0.status == .kept && $0.userOverride == true })
+        #expect(engine.trainedExamples.first?.sender == "friend@example.com")
+        #expect(engine.trainedExamples.first?.verdict == .keep)
     }
 
     @Test("S1: keep-only note cannot become the filter reason; filter-intent note can")
