@@ -223,7 +223,7 @@ public struct AIClassifier: Classifying, Sendable {
         // Claude R1: explicit "Filter after" picker only (no text guessing), after bypass/trained rules,
         // and never for protected subjects (receipts, shipping, codes, security, replies) or replied-to threads.
         if let activeNote, let maxDays = PromptBuilder.effectiveRetentionDays(activeNote),
-           !message.wasRepliedTo, !PromptBuilder.hasProtectedSubject(message.subject) {
+           !message.wasRepliedTo, !PromptBuilder.hasAgeProtectedSubject(message.subject) {
             let ageDays = max(0, Int(Date().timeIntervalSince(message.receivedAt) / 86400))
             if ageDays > maxDays {
                 return ClassificationResult(

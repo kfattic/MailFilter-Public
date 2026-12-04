@@ -1831,7 +1831,7 @@ public final class Engine {
 
         // Claude R1: deterministic, no AI call. Only rows MailFilter kept on its own (never ones the user
         // clicked Keep on), older than the note's explicit "Filter after" days, and not receipts/codes/replies.
-        // They go to Move Now for the user to confirm; nothing moves by itself.
+        // 1.5.12 (Kurt): aged rows move automatically through the normal capped auto-move queue.
         let retentionNotes = senderNotes.filter { PromptBuilder.effectiveRetentionDays($0) != nil }
         guard !retentionNotes.isEmpty else { return }
 
@@ -1839,7 +1839,7 @@ public final class Engine {
         for idx in decisions.indices {
             let d = decisions[idx]
             guard d.status == .kept, !d.isUserOverridden, d.userOverride != true,
-                  !PromptBuilder.hasProtectedSubject(d.subject),
+                  !PromptBuilder.hasAgeProtectedSubject(d.subject),
                   let note = PromptBuilder.matchingSenderNote(for: d.senderEmail, in: retentionNotes),
                   let days = PromptBuilder.effectiveRetentionDays(note),
                   now.timeIntervalSince(d.receivedAt) >= TimeInterval(days) * 86400 else { continue }
@@ -1848,15 +1848,16 @@ public final class Engine {
             decisions[idx].matchedRule = "Smart Note age limit"
             decisions[idx].reason = "Older than \(days)-day Smart Note limit (\(ageDays) days old)"
             decisions[idx].userOverride = nil
-            decisions[idx].autoMoveAttempts = nil
-            decisions[idx].autoMoveFirstTry = nil
+            decisions[idx].autoMoveAttempts = 1
+            decisions[idx].autoMoveFirstTry = now
             decisions[idx].notFoundInInbox = nil
-            decisions[idx].decisionNote = "Aged out per Smart Note — confirm with Move Now"
+            decisions[idx].decisionNote = "Aged out per Smart Note"
             queuedAny = true
-            store.appendLog("AGE   [\(d.accountTag)] \(d.logRef) queued for Move Now per Smart Note (\(days)d)")
+            store.appendLog("AGE   [\(d.accountTag)] \(d.logRef) aged out per Smart Note (\(days)d), moving")
         }
         if queuedAny {
             persistState()
+            scheduleQueuedMoveFlush(delaySeconds: 1.5)
         }
     }
 

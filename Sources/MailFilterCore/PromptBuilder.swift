@@ -44,6 +44,16 @@ public enum PromptBuilder {
         return String(t.prefix(limit)) + "…"
     }
 
+    /// 1.5.12: the Smart Note "Filter after" limit is the user's explicit choice for that sender, so it also ages out
+    /// shipping/delivery/tracking notices (e.g. USPS "Item Delivered"). Receipts, payments, codes, sign-in/security,
+    /// tickets and replies stay protected.
+    static let ageLimitExemptTerms: Set<String> = ["shipped", "shipping", "delivery", "tracking"]
+
+    public static func hasAgeProtectedSubject(_ subject: String) -> Bool {
+        let s = subject.lowercased()
+        return protectedSubjectTerms.contains { !ageLimitExemptTerms.contains($0) && s.contains($0) }
+    }
+
     public static func hasProtectedSubject(_ subject: String) -> Bool {
         let s = subject.lowercased()
         return protectedSubjectTerms.contains { s.contains($0) }

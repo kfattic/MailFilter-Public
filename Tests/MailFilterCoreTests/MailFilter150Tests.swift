@@ -338,7 +338,7 @@ struct MailFilter150Tests {
     }
 
     @MainActor
-    @Test("R1: age sweep skips user-kept rows and receipts, queues the rest for Move Now without auto-move")
+    @Test("R1/1.5.12: age sweep skips user-kept rows and receipts, auto-moves the rest (incl. delivery notices)")
     func r1SweepRespectsUserKeep() async {
         let engine = Engine(
             store: FilterStore(baseDirectory: tempDir150("mf-r1sweep")),
@@ -358,13 +358,18 @@ struct MailFilter150Tests {
             return d
         }
         engine.decisions = [row("s-auto", "Morning edition", userKept: false),
+                            row("s-usps", "USPS® Item Delivered, In/At Mailbox 9400", userKept: false),
                             row("s-user", "Morning edition", userKept: true),
                             row("s-rcpt", "Your subscription receipt", userKept: false)]
         await engine.sweepAgedSmartNoteDecisions()
         let auto = engine.decisions.first { $0.messageID == "s-auto" }
         #expect(auto?.status == .wouldMove)
-        #expect(auto?.autoMoveAttempts == nil)
+        #expect(auto?.autoMoveAttempts == 1)
         #expect(auto?.userOverride == nil)
+        #expect(engine.decisions.first { $0.messageID == "s-usps" }?.status == .wouldMove)
+        #expect(PromptBuilder.hasAgeProtectedSubject("Your order receipt #1234"))
+        #expect(PromptBuilder.hasAgeProtectedSubject("Your verification code"))
+        #expect(!PromptBuilder.hasAgeProtectedSubject("USPS® Expected Delivery by Friday"))
         #expect(engine.decisions.first { $0.messageID == "s-user" }?.status == .kept)
         #expect(engine.decisions.first { $0.messageID == "s-rcpt" }?.status == .kept)
     }

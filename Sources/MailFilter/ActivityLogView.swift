@@ -513,7 +513,7 @@ private struct DecisionInspectorDrawer: View {
                             }
                         }
                         Text(retentionDays > 0
-                            ? "Emails older than \(retentionDays) days are queued under Move Now (never receipts, codes or mail you kept)."
+                            ? "Emails older than \(retentionDays) days move to your filter folder automatically (never receipts, codes or mail you kept)."
                             : "No age limit: the AI decides with your note only.")
                             .font(.system(size: max(10, fontSize - 3.5)))
                             .foregroundStyle(.secondary)
