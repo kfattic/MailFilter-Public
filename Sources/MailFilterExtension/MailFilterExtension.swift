@@ -89,7 +89,13 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
         )
 
         let usedNuanced = PromptBuilder.isNuancedSender(msg.senderEmail, settings: settings)
-        let isNativeJunk = AccountMatcher.isNativeJunkFolder(account.destinationFolder)
+        let nativeMove: MEMessageAction? = {
+            switch AccountMatcher.nativeMoveKind(account.destinationFolder) {
+            case "archive": return .moveToArchive
+            case "junk": return .moveToJunk
+            default: return nil
+            }
+        }()
 
         // 1. 0ms Deterministic Bypass (no body needed).
         if let bypassReason = PromptBuilder.shouldBypass(message: msg, settings: settings) {
@@ -125,7 +131,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
 
         // 2. 0ms Deterministic Auto-Filter (no body needed).
         if let autoFilterReason = PromptBuilder.shouldAutoFilter(message: msg, settings: settings) {
-            if !settings.dryRun && isNativeJunk {
+            if !settings.dryRun, let nativeMove {
                 let decision = FilterDecision(
                     messageID: msg.messageID,
                     accountName: account.id,
@@ -152,7 +158,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                     receivedAt: receivedAt,
                     precomputedDecision: decision
                 ))
-                completionHandler(.action(.moveToJunk))
+                completionHandler(.action(nativeMove))
                 return
             } else if settings.dryRun {
                 let decision = FilterDecision(
@@ -222,7 +228,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
         Task {
             do {
                 let result = try await AIClassifier().classify(message: msg, settings: settings)
-                if result.shouldFilter && !settings.dryRun && isNativeJunk {
+                if result.shouldFilter && !settings.dryRun, let nativeMove {
                     let decision = FilterDecision(
                         messageID: msg.messageID,
                         accountName: account.id,
@@ -249,7 +255,7 @@ final class MailFilterActionHandler: NSObject, MEMessageActionHandler {
                         receivedAt: receivedAt,
                         precomputedDecision: decision
                     ))
-                    completionHandler(.action(.moveToJunk))
+                    completionHandler(.action(nativeMove))
                 } else if !result.shouldFilter {
                     let decision = FilterDecision(
                         messageID: msg.messageID,

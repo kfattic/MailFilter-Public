@@ -118,6 +118,12 @@ struct MailFilter150Tests {
         #expect(AccountMatcher.isNativeJunkFolder("spam"))
         #expect(!AccountMatcher.isNativeJunkFolder("Filtered"))
         #expect(!AccountMatcher.isNativeJunkFolder("INBOX"))
+        // 1.5.14: Archive is a native (non-Junk) MailKit move.
+        #expect(!AccountMatcher.isNativeJunkFolder("Archive"))
+        #expect(AccountMatcher.isNativeArchiveFolder(" archive "))
+        #expect(AccountMatcher.nativeMoveKind("Archive") == "archive")
+        #expect(AccountMatcher.nativeMoveKind("Junk Email") == "junk")
+        #expect(AccountMatcher.nativeMoveKind("Filtered") == nil)
     }
 
     @MainActor

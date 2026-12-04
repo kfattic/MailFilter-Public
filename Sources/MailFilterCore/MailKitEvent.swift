@@ -27,6 +27,19 @@ public enum AccountMatcher {
         let low = folder.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return low == "junk" || low == "junk email" || low == "spam"
     }
+
+    /// 1.5.14: "Archive" uses MailKit's native archive move (instant, and unlike Junk it does not
+    /// teach the mail server's spam filter to junk the sender before MailFilter sees it).
+    public static func isNativeArchiveFolder(_ folder: String) -> Bool {
+        folder.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "archive"
+    }
+
+    /// Native MailKit move for a destination folder, or nil when the main app must move it.
+    public static func nativeMoveKind(_ folder: String) -> String? {
+        if isNativeArchiveFolder(folder) { return "archive" }
+        if isNativeJunkFolder(folder) { return "junk" }
+        return nil
+    }
 }
 
 public struct ExtensionConfig: Codable, Sendable, Equatable {
