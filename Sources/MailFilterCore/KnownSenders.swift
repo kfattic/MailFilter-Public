@@ -6,13 +6,17 @@ public struct ContactEntry: Identifiable, Hashable, Sendable {
     public let email: String
     public let displayName: String
     public let organization: String
+    /// Company card OR a card with no person name.
     public let isOrganizationCard: Bool
+    /// 1.5.16: the card is explicitly a Company card in Contacts (not just nameless).
+    public let isCompanyType: Bool
 
-    public init(email: String, displayName: String, organization: String, isOrganizationCard: Bool) {
+    public init(email: String, displayName: String, organization: String, isOrganizationCard: Bool, isCompanyType: Bool = false) {
         self.email = email
         self.displayName = displayName
         self.organization = organization
         self.isOrganizationCard = isOrganizationCard
+        self.isCompanyType = isCompanyType
     }
 }
 
@@ -94,7 +98,8 @@ public actor KnownSenders {
                         email: email,
                         displayName: display,
                         organization: org,
-                        isOrganizationCard: isOrg
+                        isOrganizationCard: isOrg,
+                        isCompanyType: contact.contactType == .organization
                     )
                 }
             }

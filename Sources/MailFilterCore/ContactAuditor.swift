@@ -46,8 +46,49 @@ public enum ContactAuditor {
         "security", "accounts", "account", "postmaster", "mailer-daemon",
     ]
 
-    public static func preScreen(_ entry: ContactEntry) -> (isSuspect: Bool, reason: String)? {
-        let local = entry.email.split(separator: "@", maxSplits: 1).first.map(String.init) ?? ""
+    /// 1.5.16: personal mailbox providers and home internet providers. An address here is a person
+    /// unless its local part is a role/automated name. (Before 1.5.16 nameless yahoo/twc/insight cards were flagged.)
+    static let personalProviderDomains: Set<String> = [
+        "gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "rocketmail.com", "aol.com", "aim.com",
+        "hotmail.com", "outlook.com", "live.com", "msn.com", "icloud.com", "me.com", "mac.com",
+        "protonmail.com", "proton.me", "pm.me", "gmx.com", "gmx.net", "mail.com", "zoho.com",
+        "fastmail.com", "hey.com", "att.net", "sbcglobal.net", "bellsouth.net", "pacbell.net",
+        "ameritech.net", "swbell.net", "flash.net", "prodigy.net", "comcast.net", "xfinity.com",
+        "verizon.net", "charter.net", "spectrum.net", "twc.com", "rr.com", "roadrunner.com",
+        "insightbb.com", "cox.net", "earthlink.net", "mindspring.com", "juno.com", "netzero.net",
+        "netzero.com", "windstream.net", "frontier.com", "frontiernet.net", "centurylink.net",
+        "centurytel.net", "embarqmail.com", "q.com", "qwest.net", "optonline.net", "optimum.net",
+        "suddenlink.net", "mediacombb.net", "wowway.com", "bresnan.net", "cableone.net",
+        "btinternet.com", "sky.com", "shaw.ca", "rogers.com", "sympatico.ca", "telus.net",
+    ]
+
+    /// Subdomains used by bulk/marketing senders (email.brand.com, e.brand.com, news.brand.com…).
+    static let bulkSubdomains: Set<String> = [
+        "email", "e", "em", "mail", "mailer", "news", "newsletter", "mkt", "mktg", "marketing",
+        "info", "reply", "replies", "bounce", "send", "mg", "promo", "offers", "notify", "notifications",
+    ]
+
+    public static func isPersonalProvider(_ domain: String) -> Bool {
+        let d = domain.lowercased()
+        if personalProviderDomains.contains(d) { return true }
+        // Regional/ISP families: yahoo.co.uk, kc.rr.com, insight.rr.com, …
+        if d.hasPrefix("yahoo.") || d.hasSuffix(".rr.com") || d.hasSuffix(".twc.com") { return true }
+        return false
+    }
+
+    /// The local part contains a 3+ letter word from the person's name (jane.doe, jdoe, doe123 → "Jane Doe").
+    static func addressMatchesName(_ local: String, name: String) -> Bool {
+        let tokens = name.lowercased()
+            .components(separatedBy: CharacterSet.letters.inverted)
+            .filter { $0.count >= 3 }
+        return tokens.contains { local.contains($0) }
+    }
+
+    /// Decides what it can without the AI. `isSuspect == false` results are final "safe" answers.
+    public static func preScreen(_ entry: ContactEntry, sentTo: Set<String> = []) -> (isSuspect: Bool, reason: String)? {
+        let parts = entry.email.lowercased().split(separator: "@", maxSplits: 1).map(String.init)
+        let local = parts.first ?? ""
+        let domain = parts.count > 1 ? parts[1] : ""
         let compact = local
             .replacingOccurrences(of: ".", with: "")
             .replacingOccurrences(of: "_", with: "")
@@ -56,14 +97,28 @@ public enum ContactAuditor {
             || local.hasPrefix("noreply") || local.hasPrefix("no-reply") || local.hasPrefix("donotreply") {
             return (true, "Automated or role address")
         }
-        if entry.isOrganizationCard {
-            return (true, "Company or nameless contact card")
+        let labels = domain.split(separator: ".").map(String.init)
+        if labels.count >= 3, let first = labels.first, bulkSubdomains.contains(first) {
+            return (true, "Bulk-mail domain")
+        }
+        if sentTo.contains(entry.email.lowercased()) {
+            return (false, "You've emailed them")
+        }
+        if isPersonalProvider(domain) {
+            return (false, "Personal email (\(domain))")
+        }
+        if entry.isCompanyType {
+            return (true, "Company contact card")
+        }
+        if !entry.isOrganizationCard, addressMatchesName(local, name: entry.displayName) {
+            return (false, "Address matches their name")
         }
         return nil
     }
 
     public static func audit(
         entries: [ContactEntry],
+        sentTo: Set<String> = [],
         batchSize: Int = 15,
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async -> [ContactAuditResult] {
@@ -83,15 +138,29 @@ public enum ContactAuditor {
         let instructions = """
         You are auditing a user's Apple Contacts list to separate real human people from companies, brands, stores, newsletters, or automated/service accounts.
         Look closely at BOTH the email address itself (local-part and domain) and the contact name/organization.
-        Flag isCompanyOrAutomated = true whenever the email address does not look like an individual human person (for example: company support/info/sales/billing/orders/news/noreply addresses, brand/store accounts, or non-person commercial addresses).
-        Keep isCompanyOrAutomated = false for real human people — especially personal email providers (gmail, icloud, me, yahoo, outlook) and .edu/.gov addresses with human names.
+        Flag isCompanyOrAutomated = true ONLY when the address clearly belongs to a business, brand, store, service, department or automated system (for example: support, billing, orders, newsletters, a shop's or company's general mailbox).
+        Answer false for anything that could be a person: a first name, last name, initials, nickname or name with numbers in the address, at any domain — including work, school (.edu), government (.gov) and small-business domains. A person who works at a company is still a person.
+        Internet and email providers (Yahoo, AOL, Gmail, Outlook, iCloud, AT&T, Comcast, Spectrum/TWC, Insight, Charter, Cox, Verizon, BellSouth, EarthLink and similar) are personal email: answer false.
+        If you are not sure, answer false.
         Return one item for every input email with the exact email string.
         """
 
+        var decided: [ContactAuditResult] = []
+        var undecided: [ContactEntry] = []
+        for entry in entries {
+            if let pre = preScreen(entry, sentTo: sentTo) {
+                decided.append(ContactAuditResult(entry: entry, isSuspect: pre.isSuspect, reason: pre.reason))
+            } else {
+                undecided.append(entry)
+            }
+        }
+        results.append(contentsOf: decided)
+        onProgress?(decided.count, total)
+
         var index = 0
-        while index < total {
-            let end = min(total, index + max(1, batchSize))
-            let slice = Array(entries[index..<end])
+        while index < undecided.count {
+            let end = min(undecided.count, index + max(1, batchSize))
+            let slice = Array(undecided[index..<end])
 
             var byEmail: [String: ContactVerdictItem] = [:]
             if aiAvailable {
@@ -116,9 +185,7 @@ public enum ContactAuditor {
             }
 
             for entry in slice {
-                if let pre = preScreen(entry), pre.isSuspect {
-                    results.append(ContactAuditResult(entry: entry, isSuspect: true, reason: pre.reason))
-                } else if let verdict = byEmail[entry.email] {
+                if let verdict = byEmail[entry.email] {
                     let cleanReason = verdict.reason.trimmingCharacters(in: .whitespacesAndNewlines)
                     results.append(ContactAuditResult(
                         entry: entry,
@@ -131,7 +198,7 @@ public enum ContactAuditor {
             }
 
             index = end
-            onProgress?(index, total)
+            onProgress?(decided.count + index, total)
         }
 
         return results.sorted { lhs, rhs in

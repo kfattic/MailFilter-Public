@@ -238,7 +238,10 @@ public final class Engine {
         let ok = await KnownSenders.requestContactsAccessIfNeeded()
         guard ok else { return [] }
         let entries = KnownSenders.contactEntries()
-        return await ContactAuditor.audit(entries: entries) { done, total in
+        // 1.5.16: anyone you've emailed is a real correspondent, never "suspect".
+        let sent = Set(((try? await mailBridge.fetchSentRecipients(limit: 500)) ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        return await ContactAuditor.audit(entries: entries, sentTo: sent) { done, total in
             Task { @MainActor in
                 onProgress(done, total)
             }

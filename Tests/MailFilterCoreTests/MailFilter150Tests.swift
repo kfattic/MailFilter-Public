@@ -719,7 +719,28 @@ struct MailFilter150Tests {
         let human = ContactEntry(email: "jane.doe@example.edu", displayName: "Jane Doe", organization: "", isOrganizationCard: false)
         #expect(ContactAuditor.preScreen(org)?.isSuspect == true)
         #expect(ContactAuditor.preScreen(noreply)?.isSuspect == true)
-        #expect(ContactAuditor.preScreen(human) == nil)
+        #expect(ContactAuditor.preScreen(human)?.isSuspect == false) // 1.5.16: name in address = safe without AI
+    }
+
+    @Test("1.5.16 Contacts audit: ISP/freemail and nameless personal cards are safe; role, bulk and company cards are suspect")
+    func contactAuditStricterSuspect() {
+        func entry(_ email: String, _ name: String = "(No Name)", nameless: Bool = true, company: Bool = false) -> ContactEntry {
+            ContactEntry(email: email, displayName: name, organization: company ? name : "", isOrganizationCard: nameless || company, isCompanyType: company)
+        }
+        // Nameless cards at personal / ISP domains: safe (were flagged before).
+        for email in ["bob1955@yahoo.com", "mjones@insightbb.com", "kc12@twc.com", "pat@kc.rr.com", "sam@bellsouth.net", "lee@yahoo.co.uk"] {
+            #expect(ContactAuditor.preScreen(entry(email))?.isSuspect == false, "\(email)")
+        }
+        // Role / automated / bulk / explicit company cards: suspect.
+        #expect(ContactAuditor.preScreen(entry("support@yahoo.com"))?.isSuspect == true)
+        #expect(ContactAuditor.preScreen(entry("deals@shop.example"))?.isSuspect == true)
+        #expect(ContactAuditor.preScreen(entry("jane@email.brand.example"))?.isSuspect == true)
+        #expect(ContactAuditor.preScreen(entry("frontdesk@hotel.example", "Grand Hotel", nameless: false, company: true))?.isSuspect == true)
+        // Name in the address, or someone you've emailed: safe without asking the AI.
+        #expect(ContactAuditor.preScreen(entry("jdoe@firm.example", "Jane Doe", nameless: false))?.isSuspect == false)
+        #expect(ContactAuditor.preScreen(entry("x7@firm.example"), sentTo: ["x7@firm.example"])?.isSuspect == false)
+        // Unknown nameless address at a business domain still goes to the AI.
+        #expect(ContactAuditor.preScreen(entry("x7@firm.example")) == nil)
     }
 
     @Test("UnsubscribeSupport parses RFC 8058 & rejects http and Engine enforces 2-try accountability")
