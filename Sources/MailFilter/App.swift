@@ -82,6 +82,7 @@ struct MailFilterApp: App {
                 Button("Check for Updates…") {
                     Updates.shared.checkManually()
                 }
+                Text(AppVersion.label)
             }
             CommandMenu("Mail") {
                 Button("Scan Now") {
@@ -118,5 +119,14 @@ struct MailFilterApp: App {
                 .keyboardShortcut("0", modifiers: .command)
             }
         }
+    }
+}
+
+/// 1.5.19: "Version 1.5.19 (202612041510)" shown under Check for Updates.
+enum AppVersion {
+    static var label: String {
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let b = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        return "Version \(v) (\(b))"
     }
 }

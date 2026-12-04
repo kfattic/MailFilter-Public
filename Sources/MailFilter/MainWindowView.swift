@@ -341,6 +341,12 @@ private struct SidebarView: View {
                     .foregroundStyle(.secondary)
                 }
 
+                // 1.5.19: current version, right under Check for Updates.
+                Text(AppVersion.label)
+                    .font(.system(size: fontSize - 3))
+                    .foregroundStyle(.tertiary)
+                    .textSelection(.enabled)
+
                 HStack(spacing: 5) {
                     Circle()
                         .fill(engine.aiAvailable ? Color.green : Color.orange)
