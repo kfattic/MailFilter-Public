@@ -204,7 +204,7 @@ struct ActivityLogView: View {
                                 Text("Found in Junk")
                                     .font(.system(size: fontSize, weight: .bold))
                                 ForEach(engine.junkFindings) { finding in
-                                    JunkFindingRow(finding: finding, fontSize: fontSize)
+                                    JunkFindingRow(engine: engine, finding: finding, fontSize: fontSize)
                                 }
                             }
                         }
@@ -295,7 +295,8 @@ private extension ActivityLogView {
 
 /// 1.5.15: one wanted email found in the server's Junk folder.
 private struct JunkFindingRow: View {
-    @Environment(Engine.self) private var engine
+    // 1.5.17: passed in explicitly — Engine is not in the SwiftUI environment (1.5.15 crash).
+    let engine: Engine
     let finding: FilterDecision
     let fontSize: Double
     @State private var working = false
