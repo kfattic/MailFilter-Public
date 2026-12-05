@@ -779,23 +779,12 @@ public final class Engine {
             }
             var found = 0
             var allDone = batch.count == pending.count
-            for (index, var msg) in batch.enumerated() {
-                statusLine = "Checking \(junk) \(index + 1)/\(batch.count) (\(account.shortTag))…"
-                if let body = bodies[msg.messageID] { msg.snippet = body }
-                let result: ClassificationResult
-                do {
-                    result = try await classifier.classify(message: msg, settings: settings)
-                } catch {
-                    allDone = false
-                    continue
-                }
-                markJunkChecked(msg.messageID)
-                if result.shouldFilter {
-                    leftAlone += 1
-                    continue
-                }
+            // 1.5.20: a full page of headers may hide older unchecked mail; don't advance past it.
+            if headers.count >= 200 { allDone = false }
+            var needsAuth: [(IncomingMessage, ClassificationResult)] = []
+            func addFinding(_ msg: IncomingMessage, _ result: ClassificationResult, note: String) {
                 found += 1
-                junkFindings.insert(FilterDecision(
+                let finding = FilterDecision(
                     messageID: msg.messageID,
                     accountName: account.id,
                     accountTag: account.shortTag,
@@ -810,9 +799,54 @@ public final class Engine {
                     destinationFolder: junk,
                     engineUsed: result.engineUsed,
                     latencyMs: result.latencyMs,
-                    decisionNote: "Found in \(junk)",
+                    decisionNote: note,
                     usedNuancedContext: PromptBuilder.isNuancedSender(msg.senderEmail, settings: settings)
-                ), at: 0)
+                )
+                junkFindings.insert(finding, at: 0)
+                // 1.5.20: log each one so a lost list can be rebuilt from actions.log.
+                store.appendLog("JUNK  [\(account.shortTag)] FOUND \(finding.logRef) \(msg.senderEmail) | \(msg.subject) (\(result.reason) · \(result.confidence)%)")
+            }
+            for (index, var msg) in batch.enumerated() {
+                statusLine = "Checking \(junk) \(index + 1)/\(batch.count) (\(account.shortTag))…"
+                if let body = bodies[msg.messageID] { msg.snippet = body }
+                let result: ClassificationResult
+                do {
+                    result = try await classifier.classify(message: msg, settings: settings)
+                } catch {
+                    allDone = false
+                    continue
+                }
+                markJunkChecked(msg.messageID)
+                switch JunkCheck.verdict(for: result) {
+                case .leave:
+                    leftAlone += 1
+                case .needsAuth:
+                    needsAuth.append((msg, result))
+                case .wanted:
+                    addFinding(msg, result, note: "Found in \(junk)")
+                }
+            }
+            // 1.5.20 J2: From-address / subject rules only count for senders the server verified
+            // (spoofed "Always Allow" or contact mail is exactly what lands in Junk).
+            if !needsAuth.isEmpty {
+                let ids = needsAuth.map(\.0.messageID)
+                var auth: [String: String] = [:]
+                var start = 0
+                while start < ids.count {
+                    let chunk = Array(ids[start..<min(start + 25, ids.count)])
+                    let got = (try? await mailBridge.fetchAuthenticationResults(messageIDs: chunk, accountName: account.id, mailboxName: junk)) ?? [:]
+                    auth.merge(got) { a, _ in a }
+                    start += 25
+                }
+                for (msg, result) in needsAuth {
+                    let lines = auth[msg.messageID]?.components(separatedBy: "\n") ?? []
+                    if MailKitIncomingEvent.isSenderAuthenticated(authResults: lines, senderRaw: msg.senderRaw) {
+                        addFinding(msg, result, note: "Found in \(junk) · sender verified")
+                    } else {
+                        leftAlone += 1
+                        store.appendLog("JUNK  [\(account.shortTag)] not listed \(msg.senderEmail) | \(msg.subject) (\(result.reason); sender not verified)")
+                    }
+                }
             }
             if allDone { junkLastCheck[account.id] = now }
             if !batch.isEmpty {
@@ -844,8 +878,8 @@ public final class Engine {
                 accountName: finding.accountName,
                 fromMailbox: finding.destinationFolder,
                 toMailbox: "INBOX",
-                scanWindow: 250,
-                timeoutSeconds: 25
+                scanWindow: 1000,   // 1.5.20: a 30-day Junk folder can hold more than 250
+                timeoutSeconds: 40
             )
         } catch {
             store.appendLog("WARN  rescue [\(finding.accountTag)] \(finding.logRef): \(error.localizedDescription)")

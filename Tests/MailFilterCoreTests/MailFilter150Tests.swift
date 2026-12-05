@@ -36,6 +36,10 @@ final class RecordingBridge150: MailBridging, @unchecked Sendable {
     func fetchSentRecipients(limit: Int) async throws -> [String] { [] }
     // 1.5.15 Junk check
     var junkToReturn: [IncomingMessage] = []
+    var authByID: [String: String] = [:]
+    func fetchAuthenticationResults(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String] {
+        authByID.filter { messageIDs.contains($0.key) }
+    }
     var junkFetches: [(String, Date)] = []
     var movesFrom: [(String, String, String)] = []
     func fetchRecentHeaders(accountName: String, mailboxName: String, maxCount: Int, since: Date) async throws -> [IncomingMessage] {
@@ -760,6 +764,63 @@ struct MailFilter150Tests {
         #expect(engine.alwaysFilterSenders.contains("alerts@example.edu"))
         #expect(!engine.alwaysAllow.contains("alerts@example.edu"))
         #expect(engine.behaviorMode(for: "alerts@example.edu") == .alwaysFilter)
+    }
+
+    @Test("1.5.20 Junk check: only verified rule keeps and confident AI keeps are listed; C1b school addresses")
+    @MainActor
+    func junkCheckStricterWanted() async {
+        func r(_ filter: Bool, _ reason: String, _ conf: Int, _ engine: String, trace: String = "") -> ClassificationResult {
+            ClassificationResult(shouldFilter: filter, matchedRule: nil, reason: reason, confidence: conf, engineUsed: engine, traceNote: trace)
+        }
+        #expect(JunkCheck.verdict(for: r(false, "Kept (on-device model declined)", 50, "Apple Intelligence", trace: "error=guardrail")) == .leave)
+        #expect(JunkCheck.verdict(for: r(false, "IT/security alert", 75, "Apple Intelligence")) == .leave)
+        #expect(JunkCheck.verdict(for: r(false, "Order shipped", 90, "Apple Intelligence")) == .wanted)
+        #expect(JunkCheck.verdict(for: r(false, "Always Allow sender (a@b.example)", 100, "Rule Bypass")) == .needsAuth)
+        #expect(JunkCheck.verdict(for: r(false, "Replied thread protected", 100, "Rule Bypass")) == .wanted)
+        #expect(JunkCheck.verdict(for: r(true, "promo", 95, "Apple Intelligence")) == .leave)
+
+        let bridge = RecordingBridge150()
+        func junkMsg(_ id: String, _ sender: String) -> IncomingMessage {
+            IncomingMessage(messageID: id, accountName: "iCloud", senderRaw: sender, senderName: "", senderEmail: sender,
+                            subject: "Subject \(id)", snippet: "", receivedAt: Date().addingTimeInterval(-3600), wasRepliedTo: false)
+        }
+        bridge.junkToReturn = [junkMsg("j-spoof", "boss@corp.example"), junkMsg("j-real", "boss@corp.example")]
+        bridge.authByID = ["j-real": "mx.icloud.com; dkim=pass header.d=corp.example; dmarc=pass header.from=corp.example"]
+        let engine = Engine(store: FilterStore(baseDirectory: tempDir150("mf-junk-j2")), mailBridge: bridge, classifier: RecordingClassifier150())
+        engine.accounts = [AccountConfig(id: "iCloud", displayName: "iCloud", emailHint: "me@icloud.com", enabled: true, destinationFolder: "Archive", availableFolders: ["Archive", "Junk"])]
+        engine.ollamaFallbackEnabled = true
+        engine.dryRun = false
+        engine.alwaysAllow = ["boss@corp.example"]
+        await engine.scanNow(manual: true)
+        #expect(engine.junkFindings.map(\.messageID) == ["j-real"])
+        #expect(engine.junkLeftAloneCount == 1)
+
+        let student = ContactEntry(email: "jane.doe@mail.missouri.edu", displayName: "Jane Doe", organization: "", isOrganizationCard: false)
+        #expect(ContactAuditor.preScreen(student)?.isSuspect != true)
+        let nameless = ContactEntry(email: "x7@mail.school.edu", displayName: "(No Name)", organization: "", isOrganizationCard: true)
+        #expect(ContactAuditor.preScreen(nameless)?.isSuspect != true)
+        #expect(ContactAuditor.preScreen(ContactEntry(email: "deals@email.shop.example", displayName: "(No Name)", organization: "", isOrganizationCard: true))?.isSuspect == true)
+
+        // iCloud's real header layout: BIMI first, DMARC/DKIM further down the server's block.
+        let icloud = """
+        Return-Path: <bounce@news.example>
+        Received: from mx.icloud.example by p1.icloud.example
+        X-Icloud-Spam-Score: 1
+        Authentication-Results: bimi.icloud.com; bimi=skipped reason="missing evidence"
+        Authentication-Results: arc.icloud.com; arc=none
+        Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=news.example
+        Authentication-Results: dkim-verifier.icloud.com; dkim=pass
+        \theader.d=news.example header.i=@news.example
+        Received-SPF: pass
+        Received: from sender-mta.example
+        Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=bank.example
+        From: "News" <deals@news.example>
+        """
+        let trusted = MailKitIncomingEvent.trustedAuthenticationResults(rawHeaders: icloud)
+        #expect(trusted.count == 4)
+        #expect(MailKitIncomingEvent.isSenderAuthenticated(authResults: trusted, senderRaw: "News <deals@news.example>"))
+        // A forged A-R lower in the message (after another hop's Received) is ignored.
+        #expect(!MailKitIncomingEvent.isSenderAuthenticated(authResults: trusted, senderRaw: "Bank <alerts@bank.example>"))
     }
 
     @Test("1.5.16 Contacts audit: ISP/freemail and nameless personal cards are safe; role, bulk and company cards are suspect")

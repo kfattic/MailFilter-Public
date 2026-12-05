@@ -524,6 +524,26 @@ public struct PersistedState: Codable, Equatable, Sendable {
 
 /// 1.5.15: which Junk mail to check on each scan.
 public enum JunkCheck {
+    /// 1.5.20: how a classification of a server-Junk message is treated.
+    public enum Verdict: Equatable, Sendable {
+        case wanted        // list under Found in Junk
+        case needsAuth     // kept only because of the From address / subject rule: list only if the sender is verified
+        case leave         // stays in Junk, counted only
+    }
+    /// AI keeps below this confidence stay in Junk (Junk is the most adversarial mail the AI sees).
+    public static let minAIConfidence = 85
+
+    public static func verdict(for result: ClassificationResult) -> Verdict {
+        if result.shouldFilter { return .leave }
+        if result.engineUsed == "Rule Bypass" {
+            // Replied-thread status comes from Mail, not the message, so it can't be faked.
+            return result.reason == "Replied thread protected" ? .wanted : .needsAuth
+        }
+        let reason = result.reason.lowercased()
+        if reason.contains("declined") || result.traceNote.contains("error=") { return .leave }
+        return result.confidence >= minAIConfidence ? .wanted : .leave
+    }
+
     /// iCloud deletes Junk after 30 days, so never look further back than that.
     public static let maxDays = 30
     /// Re-check a day of overlap in case the server files mail late.

@@ -18,6 +18,7 @@ struct ActivityLogView: View {
 
     @State private var accountFilter = "All"
     @State private var searchText = ""
+    @State private var confirmRescueAll = false
     @State private var selectedDecisionID: UUID?
     @Environment(\.uiFontSize) private var fontSize
 
@@ -175,11 +176,23 @@ struct ActivityLogView: View {
                         .font(.system(size: fontSize - 1))
                         .buttonStyle(.bordered)
                     Button("Rescue All (\(engine.junkFindings.count))") {
-                        Task { await engine.rescueAllFromJunk() }
+                        confirmRescueAll = true
                     }
                     .font(.system(size: fontSize - 1, weight: .semibold))
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
+                    // 1.5.20: Rescue All moves mail to the Inbox and trains Keep, so ask first.
+                    .confirmationDialog(
+                        "Move \(engine.junkFindings.count) emails from Junk to your Inbox?",
+                        isPresented: $confirmRescueAll
+                    ) {
+                        Button("Rescue \(engine.junkFindings.count) to Inbox") {
+                            Task { await engine.rescueAllFromJunk() }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text(rescueAllSummary)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -278,6 +291,18 @@ struct ActivityLogView: View {
 }
 
 private extension ActivityLogView {
+    /// 1.5.20: body of the Rescue All confirmation.
+    var rescueAllSummary: String {
+        let shown: [String] = engine.junkFindings.prefix(6).map { finding in
+            let who: String = finding.senderName.isEmpty ? finding.senderEmail : finding.senderName
+            return "• " + who + ": " + finding.subject
+        }
+        var text: String = shown.joined(separator: "\n")
+        let extra: Int = engine.junkFindings.count - 6
+        if extra > 0 { text += "\n…and \(extra) more" }
+        return text + "\n\nEach one also counts as a Keep for that sender."
+    }
+
     var junkBannerText: String {
         let n = engine.junkFindings.count
         var text = "\(n) wanted email\(n == 1 ? "" : "s") found in Junk"

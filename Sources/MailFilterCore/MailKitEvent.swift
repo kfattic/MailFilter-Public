@@ -263,10 +263,49 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
     /// can be forged by the sender). Passes on `dmarc=pass` aligned to the From domain, or `dkim=pass` signed by it.
     public static func isSenderAuthenticated(headers: [String: [String]]?, senderRaw: String) -> Bool {
         guard let headers else { return false }
+        guard let top = headers.first(where: { $0.key.caseInsensitiveCompare("authentication-results") == .orderedSame })?
+            .value.first else { return false }
+        return isSenderAuthenticated(authResults: [top], senderRaw: senderRaw)
+    }
+
+    /// 1.5.20: the Authentication-Results lines the receiving server added: the first A-R header and the
+    /// A-R / Received-SPF / ARC-* headers right after it. iCloud adds five (bimi, arc, dmarc, dkim, spf) and the
+    /// first is BIMI, so "top header only" never verified an iCloud sender. Headers a sender forges sit lower,
+    /// after other hops' Received lines, so they are never in this block.
+    public static func trustedAuthenticationResults(rawHeaders: String) -> [String] {
+        var unfolded: [String] = []
+        for line in rawHeaders.replacingOccurrences(of: "\r", with: "").components(separatedBy: "\n") {
+            if let first = line.first, first == " " || first == "\t", !unfolded.isEmpty {
+                unfolded[unfolded.count - 1] += " " + line.trimmingCharacters(in: .whitespaces)
+            } else if !line.isEmpty {
+                unfolded.append(line)
+            }
+        }
+        var out: [String] = []
+        var inBlock = false
+        for line in unfolded {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].lowercased()
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if name == "authentication-results" {
+                inBlock = true
+                out.append(value)
+            } else if inBlock {
+                if name == "received-spf" || name.hasPrefix("arc-") { continue }
+                break
+            }
+        }
+        return out
+    }
+
+    /// Passes on `dmarc=pass` aligned to the From domain, or `dkim=pass` signed by it, in any of `authResults`.
+    public static func isSenderAuthenticated(authResults: [String], senderRaw: String) -> Bool {
         let fromDomain = SenderParser.parse(senderRaw).email.split(separator: "@").last.map { $0.lowercased() } ?? ""
         guard !fromDomain.isEmpty else { return false }
-        guard let top = headers.first(where: { $0.key.caseInsensitiveCompare("authentication-results") == .orderedSame })?
-            .value.first?.lowercased() else { return false }
+        return authResults.contains { isAuthenticated(line: $0.lowercased(), fromDomain: fromDomain) }
+    }
+
+    private static func isAuthenticated(line top: String, fromDomain: String) -> Bool {
         let clauses = top.components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         func props(_ clause: String) -> [String: String] {
             var out: [String: String] = [:]

@@ -30,6 +30,8 @@ public protocol MailBridging: Sendable {
     func fetchRecentHeaders(accountName: String, mailboxName: String, maxCount: Int, since: Date) async throws -> [IncomingMessage]
     /// 1.5.15 Junk check: batch bodies from any mailbox.
     func fetchMessageSnippets(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String]
+    /// 1.5.20 J2: topmost Authentication-Results header for up to 25 messages (messageID -> header text).
+    func fetchAuthenticationResults(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String]
     func moveMessage(
         messageID: String,
         accountName: String,
@@ -56,6 +58,7 @@ public extension MailBridging {
     func fetchMessageSnippets(messageIDs: [String], accountName: String) async throws -> [String: String] { [:] }
     func fetchRecentHeaders(accountName: String, mailboxName: String, maxCount: Int, since: Date) async throws -> [IncomingMessage] { [] }
     func fetchMessageSnippets(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String] { [:] }
+    func fetchAuthenticationResults(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String] { [:] }
 }
 
 public struct MailBridge: MailBridging, Sendable {
@@ -524,7 +527,7 @@ public struct MailBridge: MailBridging, Sendable {
 
     /// One AppleScript round-trip (Claude #14) that reads the newest 250 ids once and returns
     /// `id<US>body` records joined by RS for up to 25 wanted message ids.
-    public static func fetchMessageSnippetsScript(messageIDs: [String], accountName: String, maxChars: Int = 700, mailboxName: String = "INBOX") -> String {
+    public static func fetchMessageSnippetsScript(messageIDs: [String], accountName: String, maxChars: Int = 700, mailboxName: String = "INBOX", authHeaderOnly: Bool = false) -> String {
         let safeAcct = escapeAppleScriptString(accountName)
         let mailboxLookup = mailboxLookupLines(mailboxName)
         let wanted = messageIDs.prefix(25).map { "\"\(escapeAppleScriptString($0))\"" }.joined(separator: ", ")
@@ -566,7 +569,9 @@ public struct MailBridge: MailBridging, Sendable {
                                 set msgIdx to startIdx + k - 1
                                 set bodyText to ""
                                 try
-                                    set bodyText to (content of (message msgIdx of targetBox)) as text
+                                    \(authHeaderOnly
+                                        ? "set bodyText to (all headers of (message msgIdx of targetBox)) as text"
+                                        : "set bodyText to (content of (message msgIdx of targetBox)) as text")
                                 end try
                                 if (length of bodyText) > \(maxChars) then set bodyText to text 1 thru \(maxChars) of bodyText
                                 set end of outLines to (mid & us & bodyText)
@@ -608,6 +613,25 @@ public struct MailBridge: MailBridging, Sendable {
 
     public func fetchMessageSnippets(messageIDs: [String], accountName: String) async throws -> [String: String] {
         try await fetchMessageSnippets(messageIDs: messageIDs, accountName: accountName, mailboxName: "INBOX")
+    }
+
+    /// 1.5.20 J2: messageID -> the receiving server's Authentication-Results lines, joined with "\n"
+    /// (raw `all headers` read per matched message; Mail's per-header read repeats the first duplicate).
+    public func fetchAuthenticationResults(messageIDs: [String], accountName: String, mailboxName: String) async throws -> [String: String] {
+        guard !messageIDs.isEmpty else { return [:] }
+        guard Self.isMailRunning() else { throw MailBridgeError.mailNotRunning }
+        let raw = try await runAppleScript(Self.fetchMessageSnippetsScript(
+            messageIDs: messageIDs, accountName: accountName, maxChars: 12000, mailboxName: mailboxName, authHeaderOnly: true))
+        var out: [String: String] = [:]
+        for rec in raw.components(separatedBy: Self.recordSeparator) {
+            let parts = rec.components(separatedBy: Self.unitSeparator)
+            guard parts.count >= 2 else { continue }
+            let id = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = parts.dropFirst().joined(separator: " ")
+            let trusted = MailKitIncomingEvent.trustedAuthenticationResults(rawHeaders: raw)
+            if !id.isEmpty, !trusted.isEmpty { out[id] = trusted.joined(separator: "\n") }
+        }
+        return out
     }
 
     /// messageID -> snippet (whitespace-collapsed, <= 700 chars). Missing keys = not found.

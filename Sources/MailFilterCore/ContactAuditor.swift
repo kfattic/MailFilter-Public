@@ -98,7 +98,12 @@ public enum ContactAuditor {
             return (true, "Automated or role address")
         }
         let labels = domain.split(separator: ".").map(String.init)
-        if labels.count >= 3, let first = labels.first, bulkSubdomains.contains(first) {
+        // 1.5.20 C1b: name match first, and schools/governments use mail./email. for real people.
+        if !entry.isOrganizationCard, addressMatchesName(local, name: entry.displayName) {
+            return (false, "Address matches their name")
+        }
+        let isInstitution = domain.hasSuffix(".edu") || domain.hasSuffix(".gov") || domain.contains(".ac.") || domain.contains(".edu.")
+        if !isInstitution, labels.count >= 3, let first = labels.first, bulkSubdomains.contains(first) {
             return (true, "Bulk-mail domain")
         }
         if sentTo.contains(entry.email.lowercased()) {
