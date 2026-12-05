@@ -519,6 +519,9 @@ private struct DecisionInspectorDrawer: View {
     @State private var mode: SenderBehaviorMode = .smartNote
     @State private var noteDraft: String = ""
     @State private var retentionDays: Int = 0
+    /// 1.5.19: shown after a save; the mode loaded from the engine (so loading never triggers a save).
+    @State private var savedText: String?
+    @State private var loadedMode: SenderBehaviorMode?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -573,6 +576,19 @@ private struct DecisionInspectorDrawer: View {
                         Text("Always Filter (100%)").tag(SenderBehaviorMode.alwaysFilter)
                     }
                     .labelsHidden()
+                    // 1.5.19: Always Keep / Always Filter save the moment they are picked (before, only the
+                    // Save Note button saved, so picking Always Keep and leaving changed nothing).
+                    .onChange(of: mode) { _, newMode in
+                        savedText = nil
+                        guard let loadedMode, newMode != loadedMode, newMode != .smartNote else { return }
+                        save(newMode)
+                    }
+
+                    if let savedText {
+                        Text(savedText)
+                            .font(.system(size: max(10, fontSize - 3), weight: .semibold))
+                            .foregroundStyle(Color.green)
+                    }
 
                     if mode == .smartNote {
                         if engine.alwaysAllow.contains(where: { $0.caseInsensitiveCompare(decision.senderEmail) == .orderedSame }) {
@@ -626,23 +642,35 @@ private struct DecisionInspectorDrawer: View {
                             .font(.system(size: max(10, fontSize - 3.5)))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Save Note") {
-                            Task {
-                                await engine.saveSenderBehavior(decision: decision, mode: mode, noteText: noteDraft, retentionDays: retentionDays)
-                            }
+                        if mode == .smartNote {
+                            Button("Save Note") { save(.smartNote) }
+                                .font(.system(size: fontSize - 1.5, weight: .semibold))
+                                .buttonStyle(.borderedProminent)
+                                .disabled(noteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
-                        .font(.system(size: fontSize - 1.5, weight: .semibold))
-                        .buttonStyle(.borderedProminent)
-                        .disabled(mode == .smartNote && noteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .onAppear {
+        // 1.5.19: reload the sender's real setting whenever a different email is shown (onAppear
+        // only ran once, so a reused panel could show the previous sender's choice).
+        .task(id: decision.id) {
+            loadedMode = nil
+            savedText = nil
             mode = engine.behaviorMode(for: decision.senderEmail)
             noteDraft = engine.senderNote(for: decision.senderEmail)?.note ?? ""
             retentionDays = engine.senderNote(for: decision.senderEmail)?.retentionDays ?? 0
+            loadedMode = mode
+        }
+    }
+
+    private func save(_ newMode: SenderBehaviorMode) {
+        let sender = decision.senderEmail.isEmpty ? decision.senderName : decision.senderEmail
+        Task {
+            await engine.saveSenderBehavior(decision: decision, mode: newMode, noteText: noteDraft, retentionDays: retentionDays)
+            loadedMode = engine.behaviorMode(for: decision.senderEmail)
+            savedText = Engine.behaviorSavedText(mode: newMode, sender: sender)
         }
     }
 }

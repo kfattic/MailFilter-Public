@@ -722,6 +722,46 @@ struct MailFilter150Tests {
         #expect(ContactAuditor.preScreen(human)?.isSuspect == false) // 1.5.16: name in address = safe without AI
     }
 
+    @Test("1.5.19 Teach Why: Always Keep / Always Filter save, persist and reopen as the saved choice")
+    @MainActor
+    func teachWhyBehaviorSavesAndReloads() async {
+        let dir = tempDir150("mf-behavior")
+        let engine = Engine(store: FilterStore(baseDirectory: dir), mailBridge: RecordingBridge150(), classifier: RecordingClassifier150())
+        engine.dryRun = true
+        // A domain-wide note must not hide an explicit per-address choice.
+        engine.senderNotes = [SenderNote(sender: "@example.edu", displayName: "Example U", note: "keep IT alerts")]
+        let d = FilterDecision(messageID: "m-alert", accountName: "Work", accountTag: "Work", senderName: "IT Alerts", senderEmail: "alerts@example.edu",
+                               subject: "Access granted", receivedAt: Date(), status: .kept, matchedRule: nil,
+                               reason: "IT/security alert", confidence: 95, destinationFolder: "Junk", engineUsed: "AI + Note", latencyMs: 3035)
+        var seed = FilterStore(baseDirectory: tempDir150("mf-behavior-seed")).load()
+        seed.junkFindings = [d]
+        engine.applyLoadedStateForTesting(seed)
+        engine.dryRun = true
+        engine.senderNotes = [SenderNote(sender: "@example.edu", displayName: "Example U", note: "keep IT alerts")]
+        engine.decisions = [d]
+        #expect(engine.behaviorMode(for: "alerts@example.edu") == .smartNote)
+
+        await engine.saveSenderBehavior(decision: d, mode: .alwaysKeep, noteText: "")
+        #expect(engine.alwaysAllow.contains("alerts@example.edu"))
+        #expect(engine.behaviorMode(for: "alerts@example.edu") == .alwaysKeep)
+        #expect(Engine.behaviorSavedText(mode: .alwaysKeep, sender: "alerts@example.edu") == "✓ Saved — always keep alerts@example.edu")
+
+        // Saved to disk: a fresh engine on the same store reads Always Keep back.
+        engine.flushStateSync()
+        let onDisk = FilterStore(baseDirectory: dir).load()
+        #expect(onDisk.settings.alwaysAllow.contains("alerts@example.edu"))
+        // flushStateSync (quit) must keep the Junk-check state too.
+        #expect(onDisk.junkFindings?.map(\.messageID) == ["m-alert"])
+        let reopened = Engine(store: FilterStore(baseDirectory: dir), mailBridge: RecordingBridge150(), classifier: RecordingClassifier150())
+        reopened.applyLoadedStateForTesting(onDisk)
+        #expect(reopened.behaviorMode(for: "alerts@example.edu") == .alwaysKeep)
+
+        await engine.saveSenderBehavior(decision: d, mode: .alwaysFilter, noteText: "")
+        #expect(engine.alwaysFilterSenders.contains("alerts@example.edu"))
+        #expect(!engine.alwaysAllow.contains("alerts@example.edu"))
+        #expect(engine.behaviorMode(for: "alerts@example.edu") == .alwaysFilter)
+    }
+
     @Test("1.5.16 Contacts audit: ISP/freemail and nameless personal cards are safe; role, bulk and company cards are suspect")
     func contactAuditStricterSuspect() {
         func entry(_ email: String, _ name: String = "(No Name)", nameless: Bool = true, company: Bool = false) -> ContactEntry {

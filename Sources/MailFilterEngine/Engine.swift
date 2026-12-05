@@ -191,6 +191,11 @@ public final class Engine {
         }
     }
 
+    /// Tests only: load a persisted state without starting polling/listeners.
+    public func applyLoadedStateForTesting(_ state: PersistedState) {
+        applyLoadedState(state)
+    }
+
     public func flushStateSync() {
         persistTask?.cancel()
         persistTask = nil
@@ -198,7 +203,11 @@ public final class Engine {
             settings: currentSettings(),
             decisions: decisions,
             seenMessageIDs: seenOrder,
-            lastScanDate: lastScanDate
+            lastScanDate: lastScanDate,
+            // 1.5.19: was missing since 1.5.15, so quitting wiped the Junk-check state.
+            junkFindings: junkFindings,
+            junkLastCheck: junkLastCheck,
+            checkedJunkIDs: checkedJunkOrder
         )
         store.saveSync(state)
         syncExtensionConfig()
@@ -1016,14 +1025,29 @@ public final class Engine {
                !alwaysAllow.contains(where: { $0.caseInsensitiveCompare(cleanEmail) == .orderedSame }) {
                 alwaysAllow.append(cleanEmail)
             }
+            persistState()
+            store.appendLog("RULE  [\(decision.accountTag)] \(key) set to Always Keep")
             await keepInInbox(decision, alsoAllowSender: true)
+            statusLine = "Saved — always keep \(key)"
         case .alwaysFilter:
             senderNotes.removeAll { $0.sender.caseInsensitiveCompare(key) == .orderedSame }
             alwaysAllow.removeAll { $0.caseInsensitiveCompare(key) == .orderedSame }
             if !alwaysFilterSenders.contains(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) {
                 alwaysFilterSenders.append(key)
             }
+            persistState()
+            store.appendLog("RULE  [\(decision.accountTag)] \(key) set to Always Filter")
             await filterNow(decision)
+            statusLine = "Saved — always filter \(key)"
+        }
+    }
+
+    /// 1.5.19: confirmation text for the Teach Why panel ("✓ Saved — always keep x@y").
+    public static func behaviorSavedText(mode: SenderBehaviorMode, sender: String) -> String {
+        switch mode {
+        case .alwaysKeep: return "✓ Saved — always keep \(sender)"
+        case .alwaysFilter: return "✓ Saved — always filter \(sender)"
+        case .smartNote: return "✓ Saved — Smart Note for \(sender)"
         }
     }
 
@@ -1038,6 +1062,17 @@ public final class Engine {
 
     public func behaviorMode(for senderEmail: String) -> SenderBehaviorMode {
         let clean = senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !clean.isEmpty, senderNotes.contains(where: { $0.sender.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == clean }) {
+            return .smartNote
+        }
+        if !clean.isEmpty,
+           alwaysAllow.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            return .alwaysKeep
+        }
+        if !clean.isEmpty,
+           alwaysFilterSenders.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            return .alwaysFilter
+        }
         if PromptBuilder.matchingSenderNote(for: clean, in: senderNotes) != nil {
             return .smartNote
         }
