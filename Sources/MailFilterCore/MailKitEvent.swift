@@ -298,6 +298,34 @@ public struct MailKitIncomingEvent: Codable, Sendable, Equatable {
         return out
     }
 
+    /// 1.5.21 J2b: the authserv-id of an Authentication-Results value: the host before the first ";"
+    /// ("mx.microsoft.com 1; spf=…" -> "mx.microsoft.com").
+    public static func authservID(of value: String) -> String {
+        let head = value.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        return head.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map { $0.lowercased() } ?? ""
+    }
+
+    /// 1.5.21 J2b: the authserv-ids an account's own receiving server stamps on most Inbox mail. `samples` holds the
+    /// trusted-block lines of each sampled message (empty when it had none). A server that adds no
+    /// Authentication-Results gives no id, so nothing from that account is ever "verified" (a sender could forge one).
+    public static func learnAuthservIDs(samples: [[String]], minSamples: Int = 8, minShare: Double = 0.6) -> [String] {
+        guard samples.count >= minSamples else { return [] }
+        var counts: [String: Int] = [:]
+        for lines in samples {
+            for id in Set(lines.map { authservID(of: $0) }) where !id.isEmpty { counts[id, default: 0] += 1 }
+        }
+        let need = Int((Double(samples.count) * minShare).rounded(.up))
+        return counts.filter { $0.value >= need }.map(\.key).sorted()
+    }
+
+    /// 1.5.21 J2b: verified only by lines stamped with the account's own server authserv-id.
+    public static func isSenderAuthenticated(authResults: [String], senderRaw: String, trustedAuthservIDs: Set<String>) -> Bool {
+        guard !trustedAuthservIDs.isEmpty else { return false }
+        let own = authResults.filter { trustedAuthservIDs.contains(authservID(of: $0)) }
+        return isSenderAuthenticated(authResults: own, senderRaw: senderRaw)
+    }
+
     /// Passes on `dmarc=pass` aligned to the From domain, or `dkim=pass` signed by it, in any of `authResults`.
     public static func isSenderAuthenticated(authResults: [String], senderRaw: String) -> Bool {
         let fromDomain = SenderParser.parse(senderRaw).email.split(separator: "@").last.map { $0.lowercased() } ?? ""

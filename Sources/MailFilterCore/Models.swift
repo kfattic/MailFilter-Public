@@ -502,6 +502,8 @@ public struct PersistedState: Codable, Equatable, Sendable {
     public var junkLastCheck: [String: Date]?
     /// 1.5.15 Junk check: Junk message ids already classified (each is checked once).
     public var checkedJunkIDs: [String]?
+    /// 1.5.21 J2b: per account id, the authserv-ids its own receiving server stamps on Authentication-Results.
+    public var authservIDs: [String: [String]]?
 
     public init(
         settings: FilterSettings = FilterSettings(),
@@ -510,7 +512,8 @@ public struct PersistedState: Codable, Equatable, Sendable {
         lastScanDate: Date? = nil,
         junkFindings: [FilterDecision]? = nil,
         junkLastCheck: [String: Date]? = nil,
-        checkedJunkIDs: [String]? = nil
+        checkedJunkIDs: [String]? = nil,
+        authservIDs: [String: [String]]? = nil
     ) {
         self.settings = settings
         self.decisions = decisions
@@ -519,6 +522,7 @@ public struct PersistedState: Codable, Equatable, Sendable {
         self.junkFindings = junkFindings
         self.junkLastCheck = junkLastCheck
         self.checkedJunkIDs = checkedJunkIDs
+        self.authservIDs = authservIDs
     }
 }
 

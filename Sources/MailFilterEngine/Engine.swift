@@ -89,6 +89,9 @@ public final class Engine {
     /// 1.5.15 Junk check: earliest window start used in the last check (for the banner).
     public private(set) var junkCheckedSince: Date?
     private var junkLastCheck: [String: Date] = [:]
+    /// 1.5.21 J2b: per account id, the receiving server's authserv-ids (learned from Inbox mail, once a day).
+    private var authservIDs: [String: [String]] = [:]
+    private var authservLearnedAt: [String: Date] = [:]
     private var checkedJunkOrder: [String] = []
     private var checkedJunkIDs: Set<String> = []
 
@@ -196,6 +199,11 @@ public final class Engine {
         applyLoadedState(state)
     }
 
+    public func setAuthservIDsForTesting(_ ids: [String: [String]]) {
+        authservIDs = ids
+        for key in ids.keys { authservLearnedAt[key] = Date() }
+    }
+
     public func flushStateSync() {
         persistTask?.cancel()
         persistTask = nil
@@ -207,7 +215,8 @@ public final class Engine {
             // 1.5.19: was missing since 1.5.15, so quitting wiped the Junk-check state.
             junkFindings: junkFindings,
             junkLastCheck: junkLastCheck,
-            checkedJunkIDs: checkedJunkOrder
+            checkedJunkIDs: checkedJunkOrder,
+            authservIDs: authservIDs
         )
         store.saveSync(state)
         syncExtensionConfig()
@@ -407,6 +416,7 @@ public final class Engine {
         junkFindings = state.junkFindings ?? []
         junkLastCheck = state.junkLastCheck ?? [:]
         checkedJunkOrder = state.checkedJunkIDs ?? []
+        authservIDs = state.authservIDs ?? [:]
         checkedJunkIDs = Set(checkedJunkOrder)
         recomputeCounts()
     }
@@ -740,12 +750,35 @@ public final class Engine {
 
     /// Reads each account's server Junk folder since the last check (minus 1 day, max 30 days) and runs the
     /// same rules + AI as the Inbox. Wanted mail is listed in `junkFindings`; nothing is moved or deleted.
+    /// 1.5.21 J2b: learn which authserv-id(s) this account's own server stamps, from up to 12 recent Inbox messages.
+    /// Only lines with that id count as "sender verified" (Junk check and the J1 server-Junk rescue).
+    func learnAuthservIDsIfNeeded(accountID: String, tag: String) async {
+        if let at = authservLearnedAt[accountID], Date().timeIntervalSince(at) < 86_400 { return }
+        authservLearnedAt[accountID] = Date()
+        guard let inbox = try? await mailBridge.fetchRecentHeaders(accountName: accountID, mailboxName: "INBOX", maxCount: 12, since: Date().addingTimeInterval(-30 * 86_400)),
+              !inbox.isEmpty else { return }
+        let ids = inbox.map(\.messageID)
+        let got = (try? await mailBridge.fetchAuthenticationResults(messageIDs: ids, accountName: accountID, mailboxName: "INBOX")) ?? [:]
+        let samples = ids.map { got[$0]?.components(separatedBy: "\n").filter { !$0.isEmpty } ?? [] }
+        let learned = MailKitIncomingEvent.learnAuthservIDs(samples: samples)
+        guard !learned.isEmpty else {
+            store.appendLog("AUTH  [\(tag)] no consistent mail-server stamp in \(ids.count) Inbox messages; senders stay unverified")
+            return
+        }
+        if learned != authservIDs[accountID] {
+            authservIDs[accountID] = learned
+            store.appendLog("AUTH  [\(tag)] trusted mail server: \(learned.joined(separator: ", "))")
+            schedulePersistState()
+        }
+    }
+
     func checkJunkFolders(settings: FilterSettings) async {
         let now = Date()
         var earliest: Date?
         var leftAlone = 0
         for account in settings.accounts where account.enabled {
             guard let junk = JunkCheck.junkFolder(for: account) else { continue }
+            await learnAuthservIDsIfNeeded(accountID: account.id, tag: account.shortTag)
             let since = JunkCheck.windowStart(lastCheck: junkLastCheck[account.id], now: now)
             earliest = min(earliest ?? since, since)
             statusLine = "Checking \(account.shortTag) \(junk)…"
@@ -840,7 +873,8 @@ public final class Engine {
                 }
                 for (msg, result) in needsAuth {
                     let lines = auth[msg.messageID]?.components(separatedBy: "\n") ?? []
-                    if MailKitIncomingEvent.isSenderAuthenticated(authResults: lines, senderRaw: msg.senderRaw) {
+                    if MailKitIncomingEvent.isSenderAuthenticated(authResults: lines, senderRaw: msg.senderRaw,
+                                                                  trustedAuthservIDs: Set(authservIDs[account.id] ?? [])) {
                         addFinding(msg, result, note: "Found in \(junk) · sender verified")
                     } else {
                         leftAlone += 1
@@ -1744,7 +1778,8 @@ public final class Engine {
             lastScanDate: lastScanDate,
             junkFindings: junkFindings,
             junkLastCheck: junkLastCheck,
-            checkedJunkIDs: checkedJunkOrder
+            checkedJunkIDs: checkedJunkOrder,
+            authservIDs: authservIDs
         )
         store.saveAsync(state)
         syncExtensionConfig(with: settings)
@@ -2126,7 +2161,16 @@ public final class Engine {
                 let e = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 return !e.isEmpty && !domainLow.isEmpty && (e == domainLow || e == "@\(domainLow)")
             }
-        let isVerifiedRescue = exactAddressAllowed && event.senderAuthenticated == true
+        // 1.5.21: MailKit's header list loses order and iCloud's first Authentication-Results is BIMI, so the old
+        // event.senderAuthenticated never verified iCloud mail. Read the raw headers from Mail instead and trust
+        // only the receiving server's own block (learned authserv-id), same as the Junk check.
+        var isVerifiedRescue = false
+        if exactAddressAllowed {
+            let got = (try? await mailBridge.fetchAuthenticationResults(messageIDs: [decision.messageID], accountName: decision.accountName, mailboxName: serverJunk)) ?? [:]
+            let lines = got[decision.messageID]?.components(separatedBy: "\n") ?? []
+            isVerifiedRescue = MailKitIncomingEvent.isSenderAuthenticated(authResults: lines, senderRaw: event.senderRaw,
+                                                                          trustedAuthservIDs: Set(authservIDs[decision.accountName] ?? []))
+        }
 
         if isVerifiedRescue {
             decisions[idx].destinationFolder = serverJunk

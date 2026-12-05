@@ -43,6 +43,7 @@ final class RecordingBridge150: MailBridging, @unchecked Sendable {
     var junkFetches: [(String, Date)] = []
     var movesFrom: [(String, String, String)] = []
     func fetchRecentHeaders(accountName: String, mailboxName: String, maxCount: Int, since: Date) async throws -> [IncomingMessage] {
+        if mailboxName == "INBOX" { return [] } // 1.5.21 authserv-id learning sample; this fake only models Junk.
         lock.lock(); junkFetches.append((mailboxName, since)); lock.unlock()
         return junkToReturn.filter { $0.accountName == accountName && $0.receivedAt >= since }
     }
@@ -788,6 +789,7 @@ struct MailFilter150Tests {
         bridge.authByID = ["j-real": "mx.icloud.com; dkim=pass header.d=corp.example; dmarc=pass header.from=corp.example"]
         let engine = Engine(store: FilterStore(baseDirectory: tempDir150("mf-junk-j2")), mailBridge: bridge, classifier: RecordingClassifier150())
         engine.accounts = [AccountConfig(id: "iCloud", displayName: "iCloud", emailHint: "me@icloud.com", enabled: true, destinationFolder: "Archive", availableFolders: ["Archive", "Junk"])]
+        engine.setAuthservIDsForTesting(["iCloud": ["mx.icloud.com"]])
         engine.ollamaFallbackEnabled = true
         engine.dryRun = false
         engine.alwaysAllow = ["boss@corp.example"]
@@ -821,6 +823,56 @@ struct MailFilter150Tests {
         #expect(MailKitIncomingEvent.isSenderAuthenticated(authResults: trusted, senderRaw: "News <deals@news.example>"))
         // A forged A-R lower in the message (after another hop's Received) is ignored.
         #expect(!MailKitIncomingEvent.isSenderAuthenticated(authResults: trusted, senderRaw: "Bank <alerts@bank.example>"))
+    }
+
+    @Test("1.5.21 J2b: only the account's own server stamp verifies a sender; J1 rescue reads raw headers")
+    @MainActor
+    func authservIDVerification() async {
+        #expect(MailKitIncomingEvent.authservID(of: "mx.microsoft.com 1; spf=pass") == "mx.microsoft.com")
+        #expect(MailKitIncomingEvent.authservID(of: " DMARC.icloud.com; dmarc=pass") == "dmarc.icloud.com")
+        let serverBlock = ["bimi.mail.example; bimi=skipped", "dmarc.mail.example; dmarc=pass header.from=news.example",
+                           "dkim.mail.example; dkim=pass header.d=news.example"]
+        let learned = MailKitIncomingEvent.learnAuthservIDs(samples: Array(repeating: serverBlock, count: 9) + [[]])
+        #expect(learned == ["bimi.mail.example", "dkim.mail.example", "dmarc.mail.example"])
+        #expect(MailKitIncomingEvent.learnAuthservIDs(samples: Array(repeating: serverBlock, count: 7)).isEmpty)
+        let trustedIDs = Set(learned)
+        #expect(MailKitIncomingEvent.isSenderAuthenticated(authResults: serverBlock, senderRaw: "News <a@news.example>", trustedAuthservIDs: trustedIDs))
+        #expect(!MailKitIncomingEvent.isSenderAuthenticated(authResults: ["evil.example; dmarc=pass header.from=news.example"],
+                                                            senderRaw: "News <a@news.example>", trustedAuthservIDs: trustedIDs))
+
+        // Reviewer probe: the receiving server adds no Authentication-Results, the sender forges one.
+        let raw = """
+        Return-Path: <boss@example.com>
+        Received: from mx.attacker.test by mx.myserver.test; Thu, 4 Dec 2026 10:00:00 +0000
+        Received: from localhost by mx.attacker.test
+        Authentication-Results: mx.myserver.test; dmarc=pass header.from=example.com; dkim=pass header.d=example.com
+        From: Boss <boss@example.com>
+        Subject: Urgent
+        """
+        let lines = MailKitIncomingEvent.trustedAuthenticationResults(rawHeaders: raw)
+        let noStamp = MailKitIncomingEvent.learnAuthservIDs(samples: Array(repeating: [String](), count: 10))
+        #expect(noStamp.isEmpty)
+        #expect(!MailKitIncomingEvent.isSenderAuthenticated(authResults: lines, senderRaw: "Boss <boss@example.com>", trustedAuthservIDs: Set(noStamp)))
+
+        // J1 server-Junk rescue: verified from Mail's raw headers + learned id; nothing learned means label only.
+        let bridge = RecordingBridge150()
+        bridge.authByID = ["r-1": "mx.example; dmarc=pass header.from=bank.example", "r-2": "mx.example; dmarc=pass header.from=bank.example"]
+        let engine = Engine(store: FilterStore(baseDirectory: tempDir150("mf-j2b")), mailBridge: bridge, classifier: RecordingClassifier150())
+        engine.accounts = [AccountConfig(id: "Mail", displayName: "Mail", emailHint: "user@example.com", enabled: true, destinationFolder: "Archive", availableFolders: ["Archive", "Junk"])]
+        engine.alwaysAllow = ["alerts@bank.example"]
+        func kept(_ id: String) -> FilterDecision {
+            FilterDecision(messageID: id, accountName: "Mail", accountTag: "Mail", senderName: "Bank", senderEmail: "alerts@bank.example",
+                           subject: "Statement", receivedAt: Date(), status: .kept, matchedRule: nil, reason: "Always Allow sender (alerts@bank.example)",
+                           confidence: 100, destinationFolder: "Archive", engineUsed: "Rule Bypass")
+        }
+        await engine.handleMailKitEvent(MailKitIncomingEvent(messageID: "r-1", senderRaw: "alerts@bank.example", subject: "Statement",
+            recipientEmails: ["user@example.com"], receivedAt: Date(), precomputedDecision: kept("r-1"), serverJunkFolder: "Junk", senderAuthenticated: true))
+        #expect(bridge.moveCalls == 0)
+        engine.setAuthservIDsForTesting(["Mail": ["mx.example"]])
+        await engine.handleMailKitEvent(MailKitIncomingEvent(messageID: "r-2", senderRaw: "alerts@bank.example", subject: "Statement",
+            recipientEmails: ["user@example.com"], receivedAt: Date(), precomputedDecision: kept("r-2"), serverJunkFolder: "Junk"))
+        #expect(bridge.moveCalls == 1)
+        #expect(engine.decisions.first { $0.messageID == "r-2" }?.reason == "Rescued from Junk to Inbox (Always Allow)")
     }
 
     @Test("1.5.16 Contacts audit: ISP/freemail and nameless personal cards are safe; role, bulk and company cards are suspect")
@@ -939,6 +991,8 @@ struct MailFilter150Tests {
         )
         engine.accounts = [AccountConfig(id: "Personal", displayName: "Personal", emailHint: "alex@example.com", enabled: true, destinationFolder: "Filtered", availableFolders: ["Filtered", "Junk"])]
         engine.alwaysAllow = ["offers@travel.example"]
+        engine.setAuthservIDsForTesting(["Personal": ["mx.example"]])
+        bridge.authByID = ["j-1": "mx.example; dmarc=pass header.from=travel.example"]
 
         let allowed = FilterDecision(
             messageID: "j-1", accountName: "Personal", accountTag: "Personal",
