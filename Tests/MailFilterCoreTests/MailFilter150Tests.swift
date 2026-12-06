@@ -857,6 +857,20 @@ struct MailFilter150Tests {
         #expect(!MailKitIncomingEvent.isSenderAuthenticated(authResults: trusted, senderRaw: "Bank <alerts@bank.example>"))
     }
 
+    @Test("1.5.24: automatic scans check Junk at most hourly; Scan Now always checks")
+    @MainActor
+    func junkCheckHourly() async {
+        let bridge = RecordingBridge150()
+        let engine = Engine(store: FilterStore(baseDirectory: tempDir150("mf-junk-hourly")), mailBridge: bridge, classifier: NoteFilterClassifier())
+        engine.accounts = [AccountConfig(id: "Mail", displayName: "Mail", emailHint: "user@example.com", enabled: true, destinationFolder: "Archive", availableFolders: ["Archive", "Junk"])]
+        await engine.scanNow(manual: false)
+        await engine.scanNow(manual: false)
+        #expect(bridge.junkFetches.count == 1)
+        await engine.scanNow(manual: true)
+        #expect(bridge.junkFetches.count == 2)
+        #expect(JunkCheck.autoIntervalSeconds == 3600)
+    }
+
     @Test("1.5.21 J2b: only the account's own server stamp verifies a sender; J1 rescue reads raw headers")
     @MainActor
     func authservIDVerification() async {

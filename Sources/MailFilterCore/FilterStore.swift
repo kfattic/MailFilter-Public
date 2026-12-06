@@ -133,7 +133,8 @@ public final class FilterStore: Sendable {
         }
     }
 
-    private static let timestampFormatter: ISO8601DateFormatter = {
+    // 18h: ISO8601DateFormatter is thread-safe (Apple docs); only formatted here, never reconfigured.
+    nonisolated(unsafe) private static let timestampFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
         return f

@@ -552,6 +552,8 @@ public enum JunkCheck {
     public static let maxDays = 30
     /// Re-check a day of overlap in case the server files mail late.
     public static let overlapDays = 1
+    /// 1.5.24 (review): automatic scans check Junk at most this often; Scan Now always checks.
+    public static let autoIntervalSeconds: TimeInterval = 3600
     /// Most Junk emails classified per account per scan (the rest wait for the next scan).
     public static let perScanLimit = 40
 

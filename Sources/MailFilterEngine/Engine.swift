@@ -92,6 +92,9 @@ public final class Engine {
     /// 1.5.21 J2b: per account id, the receiving server's authserv-ids (learned from Inbox mail, once a day).
     private var authservIDs: [String: [String]] = [:]
     private var authservLearnedAt: [String: Date] = [:]
+    private var authservFailedAt: [String: Date] = [:]
+    /// 1.5.24: automatic scans check Junk at most once an hour (Scan Now always checks).
+    private var lastJunkCheckRun: Date?
     private var checkedJunkOrder: [String] = []
     private var checkedJunkIDs: Set<String> = []
 
@@ -672,51 +675,21 @@ public final class Engine {
                 if !settingsSnapshot.dryRun && !toMoveIDs.isEmpty {
                     isMovingQueued = true
                     defer { isMovingQueued = false }
-                    var remaining = toMoveIDs
-                    while !remaining.isEmpty {
-                        statusLine = "Moving \(remaining.count) filtered (\(account.shortTag))…"
-                        do {
-                            let expectedMax = min(remaining.count, 25)
-                            let scanWindow = max(60, settingsSnapshot.maxMessagesPerAccount + 20)
-                            let moved = try await mailBridge.moveMessagesBatch(
-                                messageIDs: remaining,
-                                accountName: account.id,
-                                fromMailbox: "INBOX",
-                                toMailbox: account.destinationFolder,
-                                maxMoves: 25,
-                                scanWindow: scanWindow,
-                                timeoutSeconds: 25
-                            )
-                            let movedSet = Set(moved)
-                            for idx in decisions.indices where movedSet.contains(decisions[idx].messageID) && decisions[idx].status == .wouldMove {
-                                decisions[idx].status = .moved
-                                decisions[idx].autoMoveAttempts = nil
-                                decisions[idx].autoMoveFirstTry = nil
-                            }
-                            remaining.removeAll { movedSet.contains($0) }
-                            movedOrWouldMove += moved.count
-                            schedulePersistState()
-                            if !moved.isEmpty {
-                                store.appendLog("MOVED [\(account.shortTag)] batch count=\(moved.count) -> \(account.destinationFolder)")
-                            }
-                            if moved.count < expectedMax {
-                                if !remaining.isEmpty {
-                                    markNotFoundInInbox(ids: remaining, accountName: account.id, scanWindow: scanWindow)
-                                }
-                                break
-                            }
-                            if !remaining.isEmpty {
-                                try? await Task.sleep(for: .milliseconds(300))
-                            }
-                        } catch {
-                            hadAccountError = true
-                            lastErrorLine = "\(account.shortTag) move queued: \(error.localizedDescription)"
-                            markRemainingForAutoRetry(ids: remaining, accountName: account.id)
-                            setAlert(AppAlert.friendly(accountTag: account.shortTag, rawError: error.localizedDescription))
-                            store.appendLog("WARN  move defer [\(account.shortTag)]: \(error.localizedDescription)")
-                            backoffUntilByAccount[account.id] = Date().addingTimeInterval(300)
-                            break
-                        }
+                    let scanWindow = max(60, settingsSnapshot.maxMessagesPerAccount + 20)
+                    let outcome = await moveInBatches(
+                        ids: toMoveIDs, accountName: account.id, destination: account.destinationFolder,
+                        scanWindow: scanWindow, timeoutSeconds: 25,
+                        status: { remaining, _ in "Moving \(remaining) filtered (\(account.shortTag))…" },
+                        onBatch: { moved, _ in "MOVED [\(account.shortTag)] batch count=\(moved) -> \(account.destinationFolder)" }
+                    )
+                    movedOrWouldMove += outcome.moved
+                    if let error = outcome.error {
+                        hadAccountError = true
+                        lastErrorLine = "\(account.shortTag) move queued: \(error.localizedDescription)"
+                        markRemainingForAutoRetry(ids: outcome.remaining, accountName: account.id)
+                        setAlert(AppAlert.friendly(accountTag: account.shortTag, rawError: error.localizedDescription))
+                        store.appendLog("WARN  move defer [\(account.shortTag)]: \(error.localizedDescription)")
+                        backoffUntilByAccount[account.id] = Date().addingTimeInterval(300)
                     }
                 }
             } catch {
@@ -729,7 +702,10 @@ public final class Engine {
         }
 
         lastScanDate = Date()
-        await checkJunkFolders(settings: settingsSnapshot)
+        if manual || lastJunkCheckRun.map({ Date().timeIntervalSince($0) >= JunkCheck.autoIntervalSeconds }) ?? true {
+            lastJunkCheckRun = Date()
+            await checkJunkFolders(settings: settingsSnapshot)
+        }
         await sweepAgedSmartNoteDecisions()
         persistState()
 
@@ -754,15 +730,35 @@ public final class Engine {
     /// Only lines with that id count as "sender verified" (Junk check and the J1 server-Junk rescue).
     func learnAuthservIDsIfNeeded(accountID: String, tag: String) async {
         if let at = authservLearnedAt[accountID], Date().timeIntervalSince(at) < 86_400 { return }
+        // 1.5.24 (review): a failed try (Mail busy, fetch error) retries after 1 h, not 24 h.
+        if let failed = authservFailedAt[accountID], Date().timeIntervalSince(failed) < 3600 { return }
+        let inbox: [IncomingMessage]
+        let got: [String: String]
+        do {
+            inbox = try await mailBridge.fetchRecentHeaders(accountName: accountID, mailboxName: "INBOX", maxCount: 12, since: Date().addingTimeInterval(-30 * 86_400))
+            got = inbox.isEmpty ? [:] : try await mailBridge.fetchAuthenticationResults(messageIDs: inbox.map(\.messageID), accountName: accountID, mailboxName: "INBOX")
+        } catch {
+            authservFailedAt[accountID] = Date()
+            store.appendLog("AUTH  [\(tag)] couldn't read Inbox headers (\(error.localizedDescription)); retry in 1 hour")
+            return
+        }
         authservLearnedAt[accountID] = Date()
-        guard let inbox = try? await mailBridge.fetchRecentHeaders(accountName: accountID, mailboxName: "INBOX", maxCount: 12, since: Date().addingTimeInterval(-30 * 86_400)),
-              !inbox.isEmpty else { return }
+        authservFailedAt[accountID] = nil
         let ids = inbox.map(\.messageID)
-        let got = (try? await mailBridge.fetchAuthenticationResults(messageIDs: ids, accountName: accountID, mailboxName: "INBOX")) ?? [:]
         let samples = ids.map { got[$0]?.components(separatedBy: "\n").filter { !$0.isEmpty } ?? [] }
         let learned = MailKitIncomingEvent.learnAuthservIDs(samples: samples)
         guard !learned.isEmpty else {
-            store.appendLog("AUTH  [\(tag)] no consistent mail-server stamp in \(ids.count) Inbox messages; senders stay unverified")
+            // 1.5.24 (review): a full sample with no consistent stamp means the server stopped stamping
+            // (or the account moved): forget the old id so a forged line with it can't verify.
+            if ids.count >= 8, authservIDs[accountID] != nil {
+                authservIDs[accountID] = nil
+                schedulePersistState()
+                store.appendLog("AUTH  [\(tag)] mail-server stamp no longer found; forgot the old one, senders stay unverified")
+            } else if ids.count < 8 {
+                store.appendLog("AUTH  [\(tag)] only \(ids.count) Inbox messages in 30 days (need 8); senders stay unverified")
+            } else {
+                store.appendLog("AUTH  [\(tag)] no consistent mail-server stamp in \(ids.count) Inbox messages; senders stay unverified")
+            }
             return
         }
         if learned != authservIDs[accountID] {
@@ -904,7 +900,7 @@ public final class Engine {
                         addFinding(msg, result, note: "Found in \(junk) · sender verified")
                     } else {
                         leftAlone += 1
-                        store.appendLog("JUNK  [\(account.shortTag)] not listed \(msg.senderEmail) | \(msg.subject) (\(result.reason); sender not verified)")
+                        store.appendLog("JUNK  [\(account.shortTag)] not listed \(msg.senderEmail) | \(msg.subject) (\(result.reason); sender not verified\((self.authservIDs[account.id] ?? []).isEmpty ? " — mail server not learned yet" : ""))")
                     }
                 }
             }
@@ -927,6 +923,47 @@ public final class Engine {
             for old in checkedJunkOrder.prefix(drop) { checkedJunkIDs.remove(old) }
             checkedJunkOrder.removeFirst(drop)
         }
+    }
+
+    /// 18b (1.5.24): the one Inbox → folder batch-move loop (chunks of 25, mark moved, 300 ms pause).
+    /// Stops on a short batch (marks the rest not found) or on an error (returned for the caller to handle).
+    private func moveInBatches(ids: [String], accountName: String, destination: String, scanWindow: Int, timeoutSeconds: Int,
+                               status: (Int, Int) -> String, onBatch: (Int, Int) -> String)
+        async -> (moved: Int, remaining: [String], error: Error?) {
+        var remaining = ids
+        var total = 0
+        while !remaining.isEmpty {
+            statusLine = status(remaining.count, total)
+            do {
+                let expectedMax = min(remaining.count, 25)
+                let moved = try await mailBridge.moveMessagesBatch(
+                    messageIDs: remaining, accountName: accountName, fromMailbox: "INBOX", toMailbox: destination,
+                    maxMoves: 25, scanWindow: scanWindow, timeoutSeconds: timeoutSeconds
+                )
+                let movedSet = Set(moved)
+                for idx in decisions.indices where movedSet.contains(decisions[idx].messageID) && decisions[idx].status == .wouldMove {
+                    decisions[idx].status = .moved
+                    decisions[idx].autoMoveAttempts = nil
+                    decisions[idx].autoMoveFirstTry = nil
+                }
+                remaining.removeAll { movedSet.contains($0) }
+                total += moved.count
+                let line = onBatch(moved.count, total)
+                schedulePersistState()
+                if !moved.isEmpty { store.appendLog(line) }
+                if moved.count < expectedMax {
+                    // The window was scanned once; the rest are no longer in recent Inbox (already moved).
+                    if !remaining.isEmpty {
+                        markNotFoundInInbox(ids: remaining, accountName: accountName, scanWindow: scanWindow)
+                    }
+                    break
+                }
+                if !remaining.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
+            } catch {
+                return (total, remaining, error)
+            }
+        }
+        return (total, remaining, nil)
     }
 
     /// 1.5.23: one line per Junk email left alone, so every verdict is in actions.log.
@@ -1332,57 +1369,26 @@ public final class Engine {
         var hadError = false
         for (group, items) in orderedGroups {
             let groupTag = items.first?.accountTag ?? group.accountName
-            var remaining = items.map(\.messageID)
-            var groupMoved = 0
-
-            while !remaining.isEmpty {
-                statusLine = "Moving \(groupTag): \(totalMoved)/\(pending.count)…"
-                do {
-                    let expectedMax = min(remaining.count, 25)
-                    let scanWindow = manual ? 250 : 60
-                    let moved = try await mailBridge.moveMessagesBatch(
-                        messageIDs: remaining,
-                        accountName: group.accountName,
-                        fromMailbox: "INBOX",
-                        toMailbox: group.destinationFolder,
-                        maxMoves: 25,
-                        scanWindow: scanWindow,
-                        timeoutSeconds: manual ? 45 : 20
-                    )
-                    let movedSet = Set(moved)
-                    for idx in decisions.indices where movedSet.contains(decisions[idx].messageID) && decisions[idx].status == .wouldMove {
-                        decisions[idx].status = .moved
-                        decisions[idx].autoMoveAttempts = nil
-                        decisions[idx].autoMoveFirstTry = nil
-                    }
-                    remaining.removeAll { movedSet.contains($0) }
-                    groupMoved += moved.count
-                    totalMoved += moved.count
-                    clearAlert(idPrefix: "timeout-\(groupTag)")
-                    clearAlert(idPrefix: "error-\(groupTag)")
-                    schedulePersistState()
-                    if !moved.isEmpty {
-                        store.appendLog("BATCH [\(groupTag)] moved=\(moved.count) total=\(groupMoved)/\(items.count) -> \(group.destinationFolder)")
-                    }
-                    if moved.count < expectedMax {
-                        // We scanned the window once; any remaining IDs are no longer in recent Inbox (already moved).
-                        if !remaining.isEmpty {
-                            markNotFoundInInbox(ids: remaining, accountName: group.accountName, scanWindow: scanWindow)
-                        }
-                        break
-                    }
-                    if !remaining.isEmpty {
-                        try? await Task.sleep(for: .milliseconds(300))
-                    }
-                } catch {
-                    hadError = true
-                    backoffUntilByAccount[group.accountName] = Date().addingTimeInterval(300)
-                    incrementRetryAttempts(ids: remaining, accountName: group.accountName, manual: manual)
-                    setAlert(AppAlert.friendly(accountTag: groupTag, rawError: error.localizedDescription))
-                    statusLine = "Move queued (\(totalMoved)/\(pending.count) moved): \(error.localizedDescription)"
-                    store.appendLog("ERROR batch move [\(groupTag)]: \(error.localizedDescription)")
-                    break
+            let totalBefore = totalMoved
+            let outcome = await moveInBatches(
+                ids: items.map(\.messageID), accountName: group.accountName, destination: group.destinationFolder,
+                scanWindow: manual ? 250 : 60, timeoutSeconds: manual ? 45 : 20,
+                status: { _, movedSoFar in "Moving \(groupTag): \(totalBefore + movedSoFar)/\(pending.count)…" },
+                onBatch: { moved, groupTotal in
+                    self.clearAlert(idPrefix: "timeout-\(groupTag)")
+                    self.clearAlert(idPrefix: "error-\(groupTag)")
+                    return "BATCH [\(groupTag)] moved=\(moved) total=\(groupTotal)/\(items.count) -> \(group.destinationFolder)"
                 }
+            )
+            let groupMoved = outcome.moved
+            totalMoved += outcome.moved
+            if let error = outcome.error {
+                hadError = true
+                backoffUntilByAccount[group.accountName] = Date().addingTimeInterval(300)
+                incrementRetryAttempts(ids: outcome.remaining, accountName: group.accountName, manual: manual)
+                setAlert(AppAlert.friendly(accountTag: groupTag, rawError: error.localizedDescription))
+                statusLine = "Move queued (\(totalMoved)/\(pending.count) moved): \(error.localizedDescription)"
+                store.appendLog("ERROR batch move [\(groupTag)]: \(error.localizedDescription)")
             }
         }
 
@@ -2273,6 +2279,8 @@ public final class Engine {
         // only the receiving server's own block (learned authserv-id), same as the Junk check.
         var isVerifiedRescue = false
         if exactAddressAllowed {
+            // 1.5.24 (review): learn here too, so accounts without a Junk folder in the list still verify.
+            await learnAuthservIDsIfNeeded(accountID: decision.accountName, tag: decision.accountTag)
             let got = (try? await mailBridge.fetchAuthenticationResults(messageIDs: [decision.messageID], accountName: decision.accountName, mailboxName: serverJunk)) ?? [:]
             let lines = got[decision.messageID]?.components(separatedBy: "\n") ?? []
             isVerifiedRescue = MailKitIncomingEvent.isSenderAuthenticated(authResults: lines, senderRaw: event.senderRaw,

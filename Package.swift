@@ -13,7 +13,9 @@ let package = Package(
     targets: [
         .target(
             name: "MailFilterCore",
-            path: "Sources/MailFilterCore"
+            path: "Sources/MailFilterCore",
+            // 18h (1.5.24): Swift 6 data-race checking where the filtering logic lives.
+            swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .target(
             name: "MailFilterEngine",
