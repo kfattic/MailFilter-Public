@@ -78,6 +78,26 @@ public enum PromptBuilder {
         }
     }
 
+    /// 1.5.23: senders the user vouched for (Always Allow address or domain, or a Smart Note). Verified mail
+    /// from them that the server put in Junk is moved back to the Inbox automatically.
+    public static func isTrustedJunkSender(_ email: String, settings: FilterSettings) -> Bool {
+        let clean = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return false }
+        if matchingSenderNote(for: clean, in: settings.senderNotes) != nil { return true }
+        for entry in settings.alwaysAllow {
+            let token = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !token.isEmpty else { continue }
+            if token.hasPrefix("@") {
+                if clean.hasSuffix(token) { return true }
+            } else if token.contains("@") {
+                if clean == token { return true }
+            } else if clean.hasSuffix("@\(token)") || clean.hasSuffix(".\(token)") {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func isNuancedSender(_ email: String, settings: FilterSettings) -> Bool {
         isNuancedDomain(email, domains: settings.nuancedDomains) || matchingSenderNote(for: email, in: settings.senderNotes) != nil
     }

@@ -619,10 +619,19 @@ private struct DecisionInspectorDrawer: View {
                         isPresented: $confirmAlwaysFilter,
                         titleVisibility: .visible
                     ) {
-                        Button("Always Filter", role: .destructive) { save(.alwaysFilter) }
+                        Button("Always Filter", role: .destructive) {
+                            loadedMode = .alwaysFilter   // so the dismiss check below doesn't undo it
+                            save(.alwaysFilter)
+                        }
                         Button("Cancel", role: .cancel) { mode = loadedMode ?? .smartNote }
                     } message: {
                         Text("This moves this email now and every future email from this sender, with no AI check. You can change it back here later.")
+                    }
+                    // 1.5.23 (review): Escape / click outside also puts the menu back.
+                    .onChange(of: confirmAlwaysFilter) { _, showing in
+                        if !showing, mode == .alwaysFilter, loadedMode != .alwaysFilter {
+                            mode = loadedMode ?? .smartNote
+                        }
                     }
 
                     if let savedText {

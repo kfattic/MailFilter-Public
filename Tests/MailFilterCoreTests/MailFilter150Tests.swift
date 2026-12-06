@@ -25,8 +25,9 @@ final class RecordingBridge150: MailBridging, @unchecked Sendable {
         lock.lock(); batchSnippetCalls += 1; batchSnippetIDs = messageIDs; lock.unlock()
         return Dictionary(uniqueKeysWithValues: messageIDs.map { ($0, "Batch body for \($0)") })
     }
+    var moveTargets: [String] = []   // "id:from->to"
     func moveMessage(messageID: String, accountName: String, fromMailbox: String, toMailbox: String, scanWindow: Int, timeoutSeconds: Int) async throws {
-        lock.lock(); moveCalls += 1; lock.unlock()
+        lock.lock(); moveCalls += 1; moveTargets.append("\(messageID):\(fromMailbox)->\(toMailbox)"); lock.unlock()
     }
     func moveMessagesBatch(messageIDs: [String], accountName: String, fromMailbox: String, toMailbox: String, maxMoves: Int, scanWindow: Int, timeoutSeconds: Int) async throws -> [String] {
         lock.lock(); batchCalls += 1; lock.unlock()
@@ -70,6 +71,14 @@ struct RecordingClassifier150: Classifying {
             return ClassificationResult(shouldFilter: true, matchedRule: "Trained Filter", reason: auto, confidence: 100, engineUsed: "Trained Rule")
         }
         return ClassificationResult(shouldFilter: false, matchedRule: nil, reason: "Kept: \(message.snippet)", confidence: 90, engineUsed: "Apple Intelligence")
+    }
+}
+
+/// 1.5.23 test: the AI (with the Smart Note) says filter.
+struct NoteFilterClassifier: Classifying {
+    func prewarm(settings: FilterSettings) {}
+    func classify(message: IncomingMessage, settings: FilterSettings) async throws -> ClassificationResult {
+        ClassificationResult(shouldFilter: true, matchedRule: "Smart Note", reason: "Note: not wanted", confidence: 92, engineUsed: "AI + Note")
     }
 }
 
@@ -794,8 +803,31 @@ struct MailFilter150Tests {
         engine.dryRun = false
         engine.alwaysAllow = ["boss@corp.example"]
         await engine.scanNow(manual: true)
-        #expect(engine.junkFindings.map(\.messageID) == ["j-real"])
+        // 1.5.23: the verified Always Allow email moves back to the Inbox by itself; the spoof stays.
+        #expect(engine.junkFindings.isEmpty)
+        #expect(bridge.moveTargets == ["j-real:Junk->INBOX"])
+        #expect(engine.decisions.first(where: { $0.messageID == "j-real" })?.status == .kept)
         #expect(engine.junkLeftAloneCount == 1)
+
+        // Smart Note sender, verified, note says filter -> back to Inbox, then queued for Archive;
+        // unverified note sender stays in Junk; domain Always Allow counts as trusted.
+        #expect(PromptBuilder.isTrustedJunkSender("deals@us.travel.example", settings: FilterSettings(alwaysAllow: ["travel.example"])))
+        #expect(PromptBuilder.isTrustedJunkSender("a@x.example", settings: FilterSettings(alwaysAllow: ["@x.example"])))
+        #expect(!PromptBuilder.isTrustedJunkSender("a@evilx.example", settings: FilterSettings(alwaysAllow: ["x.example"])))
+        let bridge2 = RecordingBridge150()
+        bridge2.junkToReturn = [junkMsg("n-ok", "deals@trips.example"), junkMsg("n-fake", "deals@trips.example")]
+        bridge2.authByID = ["n-ok": "mx.icloud.com; dmarc=pass header.from=trips.example"]
+        let engine2 = Engine(store: FilterStore(baseDirectory: tempDir150("mf-junk-123")), mailBridge: bridge2, classifier: NoteFilterClassifier())
+        engine2.accounts = [AccountConfig(id: "iCloud", displayName: "iCloud", emailHint: "me@icloud.com", enabled: true, destinationFolder: "Archive", availableFolders: ["Archive", "Junk"])]
+        engine2.setAuthservIDsForTesting(["iCloud": ["mx.icloud.com"]])
+        engine2.dryRun = false
+        engine2.senderNotes = [SenderNote(sender: "deals@trips.example", displayName: "Trips", note: "Skip New Orleans")]
+        await engine2.scanNow(manual: true)
+        #expect(bridge2.moveTargets == ["n-ok:Junk->INBOX"])
+        let moved = engine2.decisions.first(where: { $0.messageID == "n-ok" })
+        #expect(moved?.status == .wouldMove)
+        #expect(moved?.destinationFolder == "Archive")
+        #expect(engine2.decisions.first(where: { $0.messageID == "n-fake" }) == nil)
 
         let student = ContactEntry(email: "jane.doe@mail.missouri.edu", displayName: "Jane Doe", organization: "", isOrganizationCard: false)
         #expect(ContactAuditor.preScreen(student)?.isSuspect != true)
@@ -945,7 +977,7 @@ struct MailFilter150Tests {
         // 1.5.22: mail 30 h after an unsubscribe is still inside the 48 h grace period
         let early = Date().addingTimeInterval(30 * 3600)
         let d1b = FilterDecision(
-            messageID: "u-1b", accountName: "WKU", accountTag: "WKU",
+            messageID: "u-1b", accountName: "Work", accountTag: "Work",
             senderName: "Spammer", senderEmail: "blast@spammer.example", subject: "Deal 1b",
             receivedAt: early, status: .kept, matchedRule: nil, reason: "Kept",
             confidence: 70, destinationFolder: "Junk Email", engineUsed: "Apple Intelligence"

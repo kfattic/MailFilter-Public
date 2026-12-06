@@ -811,10 +811,12 @@ public final class Engine {
                 chunkStart += 25
             }
             var found = 0
+            var rescued = 0
             var allDone = batch.count == pending.count
             // 1.5.20: a full page of headers may hide older unchecked mail; don't advance past it.
             if headers.count >= 200 { allDone = false }
             var needsAuth: [(IncomingMessage, ClassificationResult)] = []
+            var trustedCandidates: [(IncomingMessage, ClassificationResult)] = []
             func addFinding(_ msg: IncomingMessage, _ result: ClassificationResult, note: String) {
                 found += 1
                 let finding = FilterDecision(
@@ -850,9 +852,15 @@ public final class Engine {
                     continue
                 }
                 markJunkChecked(msg.messageID)
+                // 1.5.23: trusted senders are decided after the sender check below.
+                if PromptBuilder.isTrustedJunkSender(msg.senderEmail, settings: settings) {
+                    trustedCandidates.append((msg, result))
+                    continue
+                }
                 switch JunkCheck.verdict(for: result) {
                 case .leave:
                     leftAlone += 1
+                    logJunkLeft(account.shortTag, msg, result)
                 case .needsAuth:
                     needsAuth.append((msg, result))
                 case .wanted:
@@ -861,8 +869,8 @@ public final class Engine {
             }
             // 1.5.20 J2: From-address / subject rules only count for senders the server verified
             // (spoofed "Always Allow" or contact mail is exactly what lands in Junk).
-            if !needsAuth.isEmpty {
-                let ids = needsAuth.map(\.0.messageID)
+            if !needsAuth.isEmpty || !trustedCandidates.isEmpty {
+                let ids = (needsAuth + trustedCandidates).map(\.0.messageID)
                 var auth: [String: String] = [:]
                 var start = 0
                 while start < ids.count {
@@ -871,10 +879,28 @@ public final class Engine {
                     auth.merge(got) { a, _ in a }
                     start += 25
                 }
-                for (msg, result) in needsAuth {
+                let trustedIDs = Set(authservIDs[account.id] ?? [])
+                func verified(_ msg: IncomingMessage) -> Bool {
                     let lines = auth[msg.messageID]?.components(separatedBy: "\n") ?? []
-                    if MailKitIncomingEvent.isSenderAuthenticated(authResults: lines, senderRaw: msg.senderRaw,
-                                                                  trustedAuthservIDs: Set(authservIDs[account.id] ?? [])) {
+                    return MailKitIncomingEvent.isSenderAuthenticated(authResults: lines, senderRaw: msg.senderRaw, trustedAuthservIDs: trustedIDs)
+                }
+                // 1.5.23 (Kurt, 2026-12-06): verified mail from a trusted sender goes back to the Inbox (teaches the
+                // server "not junk"), then gets the normal decision: kept, or filed to the account's folder.
+                for (msg, result) in trustedCandidates {
+                    if verified(msg) {
+                        if await autoRescueFromJunk(msg, result, account: account, junk: junk) { rescued += 1 } else { allDone = false }
+                        continue
+                    }
+                    switch JunkCheck.verdict(for: result) {
+                    case .wanted:
+                        addFinding(msg, result, note: "Found in \(junk)")
+                    case .needsAuth, .leave:
+                        leftAlone += 1
+                        store.appendLog("JUNK  [\(account.shortTag)] left \(msg.senderEmail) | \(msg.subject) (\(result.reason); trusted sender not verified)")
+                    }
+                }
+                for (msg, result) in needsAuth {
+                    if verified(msg) {
                         addFinding(msg, result, note: "Found in \(junk) · sender verified")
                     } else {
                         leftAlone += 1
@@ -884,7 +910,7 @@ public final class Engine {
             }
             if allDone { junkLastCheck[account.id] = now }
             if !batch.isEmpty {
-                store.appendLog("JUNK  [\(account.shortTag)] checked \(batch.count) in \(junk) since \(ISO8601DateFormatter().string(from: since)) · wanted \(found)\(allDone ? "" : " · more next scan")")
+                store.appendLog("JUNK  [\(account.shortTag)] checked \(batch.count) in \(junk) since \(ISO8601DateFormatter().string(from: since)) · wanted \(found)\(rescued > 0 ? " · moved back \(rescued)" : "")\(allDone ? "" : " · more next scan")")
             }
         }
         junkLeftAloneCount = leftAlone
@@ -901,6 +927,55 @@ public final class Engine {
             for old in checkedJunkOrder.prefix(drop) { checkedJunkIDs.remove(old) }
             checkedJunkOrder.removeFirst(drop)
         }
+    }
+
+    /// 1.5.23: one line per Junk email left alone, so every verdict is in actions.log.
+    private func logJunkLeft(_ tag: String, _ msg: IncomingMessage, _ result: ClassificationResult) {
+        store.appendLog("JUNK  [\(tag)] left \(msg.senderEmail) | \(msg.subject) (\(result.reason) · \(result.confidence)%)")
+    }
+
+    /// 1.5.23: verified mail from a trusted sender (Always Allow / Smart Note) that the server put in Junk:
+    /// move it to the Inbox, then apply the decision already made with the user's rules and notes.
+    private func autoRescueFromJunk(_ msg: IncomingMessage, _ result: ClassificationResult, account: AccountConfig, junk: String) async -> Bool {
+        let filter = result.shouldFilter
+        if filter && account.destinationFolder.caseInsensitiveCompare(junk) == .orderedSame {
+            logJunkLeft(account.shortTag, msg, result)   // its filter folder is Junk itself: nothing to do
+            return true
+        }
+        do {
+            try await mailBridge.moveMessage(messageID: msg.messageID, accountName: account.id, fromMailbox: junk,
+                                             toMailbox: "INBOX", scanWindow: 1000, timeoutSeconds: 40)
+        } catch {
+            store.appendLog("WARN  auto-rescue [\(account.shortTag)] \(msg.senderEmail): \(error.localizedDescription)")
+            return false
+        }
+        var decision = FilterDecision(
+            messageID: msg.messageID,
+            accountName: account.id,
+            accountTag: account.shortTag,
+            senderName: msg.senderName,
+            senderEmail: msg.senderEmail,
+            subject: msg.subject,
+            receivedAt: msg.receivedAt,
+            status: filter ? .wouldMove : .kept,
+            matchedRule: result.matchedRule,
+            reason: result.reason,
+            confidence: result.confidence,
+            destinationFolder: account.destinationFolder,
+            engineUsed: result.engineUsed,
+            latencyMs: result.latencyMs,
+            decisionNote: "Moved back from \(junk) (trusted sender, verified)",
+            usedNuancedContext: PromptBuilder.isNuancedSender(msg.senderEmail, settings: currentSettings())
+        )
+        if filter && !dryRun {
+            decision.autoMoveAttempts = 1
+            decision.autoMoveFirstTry = Date()
+        }
+        upsertDecision(decision)
+        markSeen(msg.messageID)
+        store.appendLog("JUNK  [\(account.shortTag)] MOVED BACK \(decision.logRef) \(msg.senderEmail) | \(msg.subject) -> INBOX (\(result.reason) · \(result.confidence)%)\(filter ? " · then to \(account.destinationFolder)" : "")")
+        if filter { scheduleQueuedMoveFlush(delaySeconds: 1.5) }
+        return true
     }
 
     /// Move a Junk finding to the Inbox (tells the server the sender is OK) and record it as a Keep.
@@ -1138,6 +1213,7 @@ public final class Engine {
         let clean = sender.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !clean.isEmpty else { return }
         alwaysAllow.removeAll { $0.caseInsensitiveCompare(clean) == .orderedSame }
+        senderNotes.removeAll { $0.sender.caseInsensitiveCompare(clean) == .orderedSame }
         if !alwaysFilterSenders.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
             alwaysFilterSenders.append(clean)
         }
