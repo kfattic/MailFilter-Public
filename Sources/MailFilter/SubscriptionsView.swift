@@ -18,6 +18,8 @@ struct SubscriptionsView: View {
     @State private var tabFilter: SubscriptionTabFilter = .active
     @State private var selectedEmails: Set<String> = []
     @State private var busyEmails: Set<String> = []
+    /// 1.5.22 (U1, mockup A): bulk unsubscribe asks first.
+    @State private var confirmBatch: [String]?
 
     private var ignoringCount: Int {
         engine.subscriptions.filter { $0.status == .ignoresUnsubscribe }.count
@@ -50,7 +52,7 @@ struct SubscriptionsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Subscriptions")
                     .font(.system(size: fontSize + 5, weight: .bold))
-                Text("Senders detected with an unsubscribe header. Senders that ignore 2nd attempts are automatically moved to Junk.")
+                Text("Senders detected with an unsubscribe header. Senders that keep mailing 48 hours after two unsubscribes show under Ignoring, so you can choose Always Filter.")
                     .font(.system(size: fontSize - 1.5))
                     .foregroundStyle(.secondary)
             }
@@ -70,16 +72,29 @@ struct SubscriptionsView: View {
                 .frame(width: 310)
 
                 Button("Instant Unsubscribe (\(selectedOneClickCount))") {
-                    let batch = Array(selectedEmails)
-                    selectedEmails.removeAll()
-                    Task {
-                        for email in batch {
-                            _ = await engine.unsubscribeSender(email)
-                        }
-                    }
+                    confirmBatch = Array(selectedEmails).sorted()
                 }
                 .buttonStyle(.bordered)
                 .disabled(selectedOneClickCount == 0)
+                .confirmationDialog(
+                    "Unsubscribe from \(confirmBatch?.count ?? 0) sender\((confirmBatch?.count ?? 0) == 1 ? "" : "s")?",
+                    isPresented: Binding(get: { confirmBatch != nil }, set: { if !$0 { confirmBatch = nil } }),
+                    titleVisibility: .visible
+                ) {
+                    Button("Unsubscribe \(confirmBatch?.count ?? 0)") {
+                        let batch = confirmBatch ?? []
+                        confirmBatch = nil
+                        selectedEmails.subtract(batch)
+                        Task {
+                            for email in batch {
+                                _ = await engine.unsubscribeSender(email)
+                            }
+                        }
+                    }
+                    Button("Cancel", role: .cancel) { confirmBatch = nil }
+                } message: {
+                    Text(Self.batchSummary(confirmBatch ?? []) + "\n\nMailFilter sends each sender's one-click unsubscribe request. This can't be undone from MailFilter.")
+                }
             }
 
             ScrollView {
@@ -108,6 +123,12 @@ struct SubscriptionsView: View {
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08)))
         }
         .padding(24)
+    }
+
+    /// 1.5.22: names up to 6 senders for the bulk-unsubscribe confirmation.
+    static func batchSummary(_ emails: [String]) -> String {
+        let shown = emails.prefix(6).joined(separator: "\n")
+        return emails.count > 6 ? shown + "\n…and \(emails.count - 6) more" : shown
     }
 
     @ViewBuilder
@@ -146,7 +167,7 @@ struct SubscriptionsView: View {
                             .padding(.vertical, 2)
                             .background(Color.orange.opacity(0.14), in: Capsule())
                     } else if rec.status == .ignoresUnsubscribe {
-                        Text("⚠ Ignores Unsubscribe · Auto-Filtered")
+                        Text("⚠ Ignores Unsubscribe")
                             .font(.system(size: fontSize - 3, weight: .semibold))
                             .foregroundStyle(.red)
                             .padding(.horizontal, 7)
@@ -179,12 +200,26 @@ struct SubscriptionsView: View {
                 .padding(.vertical, 5)
                 .background(Color.green.opacity(0.12), in: Capsule())
         case .ignoresUnsubscribe:
-            Text("Blocked (0ms)")
-                .font(.system(size: fontSize - 1.5, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.primary.opacity(0.06), in: Capsule())
+            // 1.5.22 (U1, mockup B): the user decides; senders auto-filtered by older versions stay filtered.
+            if engine.isAlwaysFiltered(rec.senderEmail) {
+                HStack(spacing: 8) {
+                    Text("Always Filtered ✓")
+                        .font(.system(size: fontSize - 1.5, weight: .semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.green.opacity(0.12), in: Capsule())
+                    Button("Stop filtering") { engine.stopFilteringSubscriptionSender(rec.senderEmail) }
+                        .font(.system(size: fontSize - 1.5))
+                        .buttonStyle(.bordered)
+                }
+            } else {
+                Button("Always Filter this sender") { engine.alwaysFilterSubscriptionSender(rec.senderEmail) }
+                    .font(.system(size: fontSize - 1.5, weight: .semibold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .help("Every future email from \(rec.senderEmail) goes to your filter folder")
+            }
         case .active, .returnedAfterFirstTry:
             let isRetry = (rec.status == .returnedAfterFirstTry)
             let label: String = {

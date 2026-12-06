@@ -1124,6 +1124,37 @@ public final class Engine {
         persistState()
     }
 
+    /// 1.5.22 (U1): mail arriving this long after an unsubscribe counts as the sender ignoring it
+    /// (was 24 h; lists may take up to 2 days to process an opt-out).
+    public static let unsubscribeGraceSeconds: TimeInterval = 48 * 3600
+
+    public func isAlwaysFiltered(_ sender: String) -> Bool {
+        let clean = sender.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !clean.isEmpty && alwaysFilterSenders.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame })
+    }
+
+    /// 1.5.22 (U1): the Ignoring tab's "Always Filter this sender" button.
+    public func alwaysFilterSubscriptionSender(_ sender: String) {
+        let clean = sender.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return }
+        alwaysAllow.removeAll { $0.caseInsensitiveCompare(clean) == .orderedSame }
+        if !alwaysFilterSenders.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            alwaysFilterSenders.append(clean)
+        }
+        persistState()
+        store.appendLog("RULE  \(clean) set to Always Filter (ignores unsubscribe)")
+        statusLine = "Saved — always filter \(clean)"
+    }
+
+    /// 1.5.22 (U1): the Ignoring tab's "Stop filtering" button.
+    public func stopFilteringSubscriptionSender(_ sender: String) {
+        let clean = sender.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        removeAlwaysFilterSender(clean)
+        store.appendLog("RULE  \(clean.lowercased()) removed from Always Filter")
+        statusLine = "Stopped filtering \(clean.lowercased())"
+    }
+
     public func removeSenderNote(_ id: UUID) {
         senderNotes.removeAll { $0.id == id }
     }
@@ -2238,17 +2269,15 @@ public final class Engine {
 
             if rec.status == .unsubscribed,
                let lastUnsub = rec.lastUnsubscribedAt,
-               event.receivedAt.timeIntervalSince(lastUnsub) >= 24 * 3600 {
+               event.receivedAt.timeIntervalSince(lastUnsub) >= Engine.unsubscribeGraceSeconds {
                 rec.emailsAfterUnsubscribe += 1
                 if rec.unsubscribeAttempts <= 1 {
                     rec.status = .returnedAfterFirstTry
                 } else {
+                    // 1.5.22 (U1, mockup B approved 2026-12-05): flag only. The user chooses
+                    // "Always Filter this sender" on the Ignoring tab; nothing is filtered automatically.
                     rec.status = .ignoresUnsubscribe
-                    alwaysAllow.removeAll { $0.caseInsensitiveCompare(email) == .orderedSame }
-                    if !alwaysFilterSenders.contains(where: { $0.caseInsensitiveCompare(email) == .orderedSame }) {
-                        alwaysFilterSenders.append(email)
-                    }
-                    store.appendLog("UNSUB [\(decision.accountTag)] \(email) ignored 2nd unsubscribe -> auto-filtered")
+                    store.appendLog("UNSUB [\(decision.accountTag)] \(email) ignored 2nd unsubscribe -> listed under Ignoring")
                 }
             }
             subscriptions[idx] = rec

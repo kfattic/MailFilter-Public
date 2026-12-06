@@ -942,8 +942,22 @@ struct MailFilter150Tests {
         #expect(engine.subscriptions.first?.status == .unsubscribed)
         #expect(engine.subscriptions.first?.unsubscribeAttempts == 1)
 
-        // Returned 2 days after 1st unsubscribe -> flagged for 2nd try
-        let future1 = Date().addingTimeInterval(48 * 3600)
+        // 1.5.22: mail 30 h after an unsubscribe is still inside the 48 h grace period
+        let early = Date().addingTimeInterval(30 * 3600)
+        let d1b = FilterDecision(
+            messageID: "u-1b", accountName: "WKU", accountTag: "WKU",
+            senderName: "Spammer", senderEmail: "blast@spammer.example", subject: "Deal 1b",
+            receivedAt: early, status: .kept, matchedRule: nil, reason: "Kept",
+            confidence: 70, destinationFolder: "Junk Email", engineUsed: "Apple Intelligence"
+        )
+        await engine.handleMailKitEvent(MailKitIncomingEvent(
+            messageID: "u-1b", senderRaw: "blast@spammer.example", subject: "Deal 1b",
+            recipientEmails: ["user@example.com"], receivedAt: early, precomputedDecision: d1b, unsubscribeInfo: info
+        ))
+        #expect(engine.subscriptions.first?.status == .unsubscribed)
+
+        // Returned 3 days after 1st unsubscribe -> flagged for 2nd try
+        let future1 = Date().addingTimeInterval(72 * 3600)
         let d2 = FilterDecision(
             messageID: "u-2", accountName: "Personal", accountTag: "Personal",
             senderName: "Spammer", senderEmail: "blast@spammer.example", subject: "Deal 2",
@@ -959,8 +973,8 @@ struct MailFilter150Tests {
         _ = await engine.unsubscribeSender("blast@spammer.example")
         #expect(engine.subscriptions.first?.unsubscribeAttempts == 2)
 
-        // Returned 2 days after 2nd unsubscribe -> ignoresUnsubscribe + auto-added to alwaysFilterSenders
-        let future2 = Date().addingTimeInterval(96 * 3600)
+        // Returned 3 days after 2nd unsubscribe -> ignoresUnsubscribe, but (1.5.22) NOT auto-filtered
+        let future2 = Date().addingTimeInterval(144 * 3600)
         let d3 = FilterDecision(
             messageID: "u-3", accountName: "Personal", accountTag: "Personal",
             senderName: "Spammer", senderEmail: "blast@spammer.example", subject: "Deal 3",
@@ -972,7 +986,19 @@ struct MailFilter150Tests {
             recipientEmails: ["alex@example.com"], receivedAt: future2, precomputedDecision: d3, unsubscribeInfo: info
         ))
         #expect(engine.subscriptions.first?.status == .ignoresUnsubscribe)
-        #expect(engine.alwaysFilterSenders.contains("blast@spammer.example"))
+        #expect(!engine.alwaysFilterSenders.contains("blast@spammer.example"))
+        #expect(!engine.isAlwaysFiltered("blast@spammer.example"))
+
+        // The Ignoring tab's buttons: Always Filter this sender, then Stop filtering
+        engine.alwaysAllow = ["blast@spammer.example"]
+        engine.alwaysFilterSubscriptionSender("Blast@Spammer.example")
+        #expect(engine.isAlwaysFiltered("blast@spammer.example"))
+        #expect(engine.alwaysAllow.isEmpty)
+        engine.alwaysFilterSubscriptionSender("blast@spammer.example")
+        #expect(engine.alwaysFilterSenders.filter { $0 == "blast@spammer.example" }.count == 1)
+        engine.stopFilteringSubscriptionSender("blast@spammer.example")
+        #expect(!engine.isAlwaysFiltered("blast@spammer.example"))
+        #expect(Engine.unsubscribeGraceSeconds == 48 * 3600)
     }
 
     @Test("Server-junked Always Allow rescues to Inbox; non-allowlisted notes server folder")

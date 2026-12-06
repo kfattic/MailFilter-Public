@@ -547,6 +547,8 @@ private struct DecisionInspectorDrawer: View {
     /// 1.5.19: shown after a save; the mode loaded from the engine (so loading never triggers a save).
     @State private var savedText: String?
     @State private var loadedMode: SenderBehaviorMode?
+    /// 1.5.22 (mockup C): picking Always Filter asks first; Cancel puts the menu back.
+    @State private var confirmAlwaysFilter = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -606,7 +608,21 @@ private struct DecisionInspectorDrawer: View {
                     .onChange(of: mode) { _, newMode in
                         savedText = nil
                         guard let loadedMode, newMode != loadedMode, newMode != .smartNote else { return }
-                        save(newMode)
+                        if newMode == .alwaysFilter {
+                            confirmAlwaysFilter = true
+                        } else {
+                            save(newMode)
+                        }
+                    }
+                    .confirmationDialog(
+                        "Always filter \(decision.senderEmail.isEmpty ? decision.senderName : decision.senderEmail)?",
+                        isPresented: $confirmAlwaysFilter,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Always Filter", role: .destructive) { save(.alwaysFilter) }
+                        Button("Cancel", role: .cancel) { mode = loadedMode ?? .smartNote }
+                    } message: {
+                        Text("This moves this email now and every future email from this sender, with no AI check. You can change it back here later.")
                     }
 
                     if let savedText {
