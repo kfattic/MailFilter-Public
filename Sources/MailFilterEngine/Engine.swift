@@ -884,7 +884,13 @@ public final class Engine {
                 // server "not junk"), then gets the normal decision: kept, or filed to the account's folder.
                 for (msg, result) in trustedCandidates {
                     if verified(msg) {
-                        if await autoRescueFromJunk(msg, result, account: account, junk: junk) { rescued += 1 } else { allDone = false }
+                        if dryRun || paused {
+                            addFinding(msg, result, note: "Found in \(junk) · trusted sender verified (dry run)")
+                        } else if await autoRescueFromJunk(msg, result, account: account, junk: junk) {
+                            rescued += 1
+                        } else {
+                            allDone = false
+                        }
                         continue
                     }
                     switch JunkCheck.verdict(for: result) {
@@ -974,6 +980,7 @@ public final class Engine {
     /// 1.5.23: verified mail from a trusted sender (Always Allow / Smart Note) that the server put in Junk:
     /// move it to the Inbox, then apply the decision already made with the user's rules and notes.
     private func autoRescueFromJunk(_ msg: IncomingMessage, _ result: ClassificationResult, account: AccountConfig, junk: String) async -> Bool {
+        guard !dryRun, !paused else { return false }
         let filter = result.shouldFilter
         if filter && account.destinationFolder.caseInsensitiveCompare(junk) == .orderedSame {
             logJunkLeft(account.shortTag, msg, result)   // its filter folder is Junk itself: nothing to do

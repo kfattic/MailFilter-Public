@@ -810,9 +810,10 @@ struct MailFilter150Tests {
         #expect(engine.junkLeftAloneCount == 1)
 
         // Smart Note sender, verified, note says filter -> back to Inbox, then queued for Archive;
-        // unverified note sender stays in Junk; domain Always Allow counts as trusted.
-        #expect(PromptBuilder.isTrustedJunkSender("deals@us.travel.example", settings: FilterSettings(alwaysAllow: ["travel.example"])))
-        #expect(PromptBuilder.isTrustedJunkSender("a@x.example", settings: FilterSettings(alwaysAllow: ["@x.example"])))
+        // unverified note sender stays in Junk; A2: domain Always Allow does NOT auto-rescue (manual Found in Junk).
+        #expect(!PromptBuilder.isTrustedJunkSender("deals@us.travel.example", settings: FilterSettings(alwaysAllow: ["travel.example"])))
+        #expect(!PromptBuilder.isTrustedJunkSender("a@x.example", settings: FilterSettings(alwaysAllow: ["@x.example"])))
+        #expect(PromptBuilder.isTrustedJunkSender("a@x.example", settings: FilterSettings(alwaysAllow: ["a@x.example"])))
         #expect(!PromptBuilder.isTrustedJunkSender("a@evilx.example", settings: FilterSettings(alwaysAllow: ["x.example"])))
         let bridge2 = RecordingBridge150()
         bridge2.junkToReturn = [junkMsg("n-ok", "deals@trips.example"), junkMsg("n-fake", "deals@trips.example")]
@@ -828,6 +829,32 @@ struct MailFilter150Tests {
         #expect(moved?.status == .wouldMove)
         #expect(moved?.destinationFolder == "Archive")
         #expect(engine2.decisions.first(where: { $0.messageID == "n-fake" }) == nil)
+
+        // A1: Dry Run must NOT auto-rescue verified trusted senders from Junk.
+        let bridgeDry = RecordingBridge150()
+        bridgeDry.junkToReturn = [junkMsg("dry-1", "boss@corp.example")]
+        bridgeDry.authByID = ["dry-1": "mx.icloud.com; dmarc=pass header.from=corp.example"]
+        let engineDry = Engine(store: FilterStore(baseDirectory: tempDir150("mf-junk-a1")), mailBridge: bridgeDry, classifier: NoteFilterClassifier())
+        engineDry.accounts = [AccountConfig(id: "iCloud", displayName: "iCloud", emailHint: "me@icloud.com", enabled: true, destinationFolder: "Archive", availableFolders: ["Archive", "Junk"])]
+        engineDry.setAuthservIDsForTesting(["iCloud": ["mx.icloud.com"]])
+        engineDry.alwaysAllow = ["boss@corp.example"]
+        engineDry.dryRun = true
+        await engineDry.scanNow(manual: true)
+        #expect(bridgeDry.moveTargets.isEmpty)
+        #expect(engineDry.junkFindings.contains { $0.messageID == "dry-1" })
+
+        // A2: Always Allow domain (@gmail.com) + verified sender must NOT auto-rescue; appears in Found in Junk.
+        let bridgeDom = RecordingBridge150()
+        bridgeDom.junkToReturn = [junkMsg("dom-1", "stranger@gmail.com")]
+        bridgeDom.authByID = ["dom-1": "mx.icloud.com; dmarc=pass header.from=gmail.com"]
+        let engineDom = Engine(store: FilterStore(baseDirectory: tempDir150("mf-junk-a2")), mailBridge: bridgeDom, classifier: AIClassifier())
+        engineDom.accounts = [AccountConfig(id: "iCloud", displayName: "iCloud", emailHint: "me@icloud.com", enabled: true, destinationFolder: "Archive", availableFolders: ["Archive", "Junk"])]
+        engineDom.setAuthservIDsForTesting(["iCloud": ["mx.icloud.com"]])
+        engineDom.alwaysAllow = ["@gmail.com"]
+        engineDom.dryRun = false
+        await engineDom.scanNow(manual: true)
+        #expect(bridgeDom.moveTargets.isEmpty)
+        #expect(engineDom.junkFindings.contains { $0.messageID == "dom-1" })
 
         let student = ContactEntry(email: "jane.doe@mail.missouri.edu", displayName: "Jane Doe", organization: "", isOrganizationCard: false)
         #expect(ContactAuditor.preScreen(student)?.isSuspect != true)

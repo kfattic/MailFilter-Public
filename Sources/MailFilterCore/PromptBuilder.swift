@@ -78,24 +78,20 @@ public enum PromptBuilder {
         }
     }
 
-    /// 1.5.23: senders the user vouched for (Always Allow address or domain, or a Smart Note). Verified mail
-    /// from them that the server put in Junk is moved back to the Inbox automatically.
+    /// 1.5.25 (A2): only exact-address Always Allow entries and exact-address Smart Notes trigger
+    /// automatic Junk rescue. Domain-level entries go through Found in Junk for manual rescue.
     public static func isTrustedJunkSender(_ email: String, settings: FilterSettings) -> Bool {
         let clean = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !clean.isEmpty else { return false }
-        if matchingSenderNote(for: clean, in: settings.senderNotes) != nil { return true }
-        for entry in settings.alwaysAllow {
-            let token = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !token.isEmpty else { continue }
-            if token.hasPrefix("@") {
-                if clean.hasSuffix(token) { return true }
-            } else if token.contains("@") {
-                if clean == token { return true }
-            } else if clean.hasSuffix("@\(token)") || clean.hasSuffix(".\(token)") {
-                return true
-            }
+        let exactNote = settings.senderNotes.contains { note in
+            let s = note.sender.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return s.contains("@") && !s.hasPrefix("@") && s == clean
         }
-        return false
+        if exactNote { return true }
+        return settings.alwaysAllow.contains { entry in
+            let token = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return token.contains("@") && !token.hasPrefix("@") && token == clean
+        }
     }
 
     public static func isNuancedSender(_ email: String, settings: FilterSettings) -> Bool {
