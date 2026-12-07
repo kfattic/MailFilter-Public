@@ -134,7 +134,8 @@ public struct AIClassifier: Classifying, Sendable {
         engine: String,
         latencyMs: Int = 0,
         traceNote: String = "",
-        hasCustomNote: Bool = false
+        hasCustomNote: Bool = false,
+        isAlwaysAllowedWithNote: Bool = false
     ) -> ClassificationResult {
         let conf = min(100, max(50, confidence))
         let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -154,6 +155,17 @@ public struct AIClassifier: Classifying, Sendable {
                 shouldFilter: false,
                 matchedRule: nil,
                 reason: "Kept: no enabled rule matched",
+                confidence: conf,
+                engineUsed: engine,
+                latencyMs: latencyMs,
+                traceNote: traceNote
+            )
+        }
+        if isAlwaysAllowedWithNote && rule != "Custom User Note" {
+            return ClassificationResult(
+                shouldFilter: false,
+                matchedRule: nil,
+                reason: "Always Allow sender (Smart Note did not filter)",
                 confidence: conf,
                 engineUsed: engine,
                 latencyMs: latencyMs,
@@ -250,13 +262,18 @@ public struct AIClassifier: Classifying, Sendable {
             )
         }
 
+        let isAlwaysAllowed = PromptBuilder.isInAlwaysAllow(message.senderEmail, settings: settings)
+        let isAlwaysAllowedWithNote = isAlwaysAllowed && activeNote != nil
+        let noteAllowsFilter = activeNote.map(PromptBuilder.noteHasFilterIntent) ?? false
+
         let instructions = PromptBuilder.buildInstructions(
             rules: settings.rules,
             trainedExamples: settings.trainedExamples,
             forSender: message.senderEmail,
             subject: message.subject,
             nuancedDomains: settings.nuancedDomains,
-            senderNote: activeNote
+            senderNote: activeNote,
+            isAlwaysAllowed: isAlwaysAllowed
         )
         let prompt = PromptBuilder.buildUserPrompt(message: message)
         let engineTag = (activeNote != nil || isNuanced) ? "AI + Note" : "Apple Intelligence"
@@ -284,7 +301,8 @@ public struct AIClassifier: Classifying, Sendable {
                     engine: engineTag,
                     latencyMs: Self.elapsedMs(since: startTime),
                     traceNote: traceNote,
-                    hasCustomNote: activeNote.map(PromptBuilder.noteHasFilterIntent) ?? false
+                    hasCustomNote: noteAllowsFilter,
+                    isAlwaysAllowedWithNote: isAlwaysAllowedWithNote
                 )
             } catch let error as LanguageModelSession.GenerationError {
                 switch error {
@@ -297,7 +315,8 @@ public struct AIClassifier: Classifying, Sendable {
                         forSender: message.senderEmail,
                         subject: message.subject,
                         nuancedDomains: settings.nuancedDomains,
-                        senderNote: activeNote
+                        senderNote: activeNote,
+                        isAlwaysAllowed: isAlwaysAllowed
                     )
                     let slimSession = LanguageModelSession(
                         model: SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations),
@@ -318,7 +337,8 @@ public struct AIClassifier: Classifying, Sendable {
                             engine: engineTag,
                             latencyMs: Self.elapsedMs(since: startTime),
                             traceNote: traceNote.isEmpty ? "Retried with slim prompt" : traceNote,
-                            hasCustomNote: activeNote.map(PromptBuilder.noteHasFilterIntent) ?? false
+                            hasCustomNote: noteAllowsFilter,
+                            isAlwaysAllowedWithNote: isAlwaysAllowedWithNote
                         )
                     }
                     return Self.kept("Kept (prompt too long for on-device model)", latencyMs: Self.elapsedMs(since: startTime))
@@ -331,7 +351,9 @@ public struct AIClassifier: Classifying, Sendable {
                             prompt: prompt,
                             modelName: settings.ollamaModel,
                             rules: settings.rules,
-                            traceNote: traceNote
+                            traceNote: traceNote,
+                            hasCustomNote: noteAllowsFilter,
+                            isAlwaysAllowedWithNote: isAlwaysAllowedWithNote
                         )
                     }
                     return Self.kept("Kept (on-device model declined)", latencyMs: Self.elapsedMs(since: startTime), traceNote: "error=guardrail")
@@ -342,7 +364,9 @@ public struct AIClassifier: Classifying, Sendable {
                             prompt: prompt,
                             modelName: settings.ollamaModel,
                             rules: settings.rules,
-                            traceNote: traceNote
+                            traceNote: traceNote,
+                            hasCustomNote: noteAllowsFilter,
+                            isAlwaysAllowedWithNote: isAlwaysAllowedWithNote
                         )
                     }
                     return Self.kept("Kept (on-device model error: \(Self.kind(error)))", latencyMs: Self.elapsedMs(since: startTime), traceNote: "error=\(Self.kind(error))")
@@ -365,7 +389,9 @@ public struct AIClassifier: Classifying, Sendable {
                 prompt: prompt,
                 modelName: settings.ollamaModel,
                 rules: settings.rules,
-                traceNote: traceNote
+                traceNote: traceNote,
+                hasCustomNote: noteAllowsFilter,
+                isAlwaysAllowedWithNote: isAlwaysAllowedWithNote
             )
         } else {
             throw AIClassifierError.retryLater(availability.label)
@@ -441,7 +467,9 @@ public struct AIClassifier: Classifying, Sendable {
         prompt: String,
         modelName: String,
         rules: [FilterRule],
-        traceNote: String
+        traceNote: String,
+        hasCustomNote: Bool = false,
+        isAlwaysAllowedWithNote: Bool = false
     ) async throws -> ClassificationResult {
         guard let url = URL(string: "http://127.0.0.1:11434/api/chat") else {
             throw AIClassifierError.ollamaFailed("Invalid local Ollama URL")
@@ -495,7 +523,9 @@ public struct AIClassifier: Classifying, Sendable {
             rules: rules,
             engine: "Local Ollama",
             latencyMs: Self.elapsedMs(since: startTime),
-            traceNote: traceNote
+            traceNote: traceNote,
+            hasCustomNote: hasCustomNote,
+            isAlwaysAllowedWithNote: isAlwaysAllowedWithNote
         )
     }
 }

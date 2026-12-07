@@ -78,6 +78,23 @@ public enum PromptBuilder {
         }
     }
 
+    public static func isInAlwaysAllow(_ email: String, settings: FilterSettings) -> Bool {
+        let clean = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return false }
+        for entry in settings.alwaysAllow {
+            let token = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !token.isEmpty else { continue }
+            if token.hasPrefix("@") {
+                if clean.hasSuffix(token) { return true }
+            } else if token.contains("@") {
+                if clean == token { return true }
+            } else if clean.hasSuffix("@\(token)") || clean.hasSuffix(".\(token)") {
+                return true
+            }
+        }
+        return false
+    }
+
     /// 1.5.25 (A2): only exact-address Always Allow entries and exact-address Smart Notes trigger
     /// automatic Junk rescue. Domain-level entries go through Found in Junk for manual rescue.
     public static func isTrustedJunkSender(_ email: String, settings: FilterSettings) -> Bool {
@@ -293,7 +310,8 @@ public enum PromptBuilder {
         forSender: String = "",
         subject: String = "",
         nuancedDomains: [String] = [],
-        senderNote: SenderNote? = nil
+        senderNote: SenderNote? = nil,
+        isAlwaysAllowed: Bool = false
     ) -> String {
         let activeRules = rules.filter(\.enabled)
         let ruleLines = activeRules.enumerated().map { idx, rule in
@@ -320,13 +338,16 @@ public enum PromptBuilder {
         // "not mentioned" into "filter" and never overrides the never-filter list unless it says so.
         var noteBlock = ""
         if hasCustomNote, let senderNote {
+            let fallbackInstruction = isAlwaysAllowed
+                ? "This sender is on the user's Always Allow list: DEFAULT to KEEP IN INBOX (shouldFilter = false) unless the Custom User Note above explicitly asks to filter this specific email. Do NOT filter it under general marketing, retail, or newsletter rules."
+                : "If the note does not cover this email, ignore the note and decide with the rules below. Never filter an email just because the note doesn't mention it."
             noteBlock = """
 
             Custom User Note for THIS sender ONLY (\(senderNote.sender)) — it outranks the filter rules, the bulk-subdomain rule and the training examples below:
             "\(trimmedNote)"
             If the note says the user wants to keep, read or see this kind of email, set shouldFilter = false.
             If the note says to filter this kind of email, set shouldFilter = true and set matchedRule = "Custom User Note".
-            If the note does not cover this email, ignore the note and decide with the rules below. Never filter an email just because the note doesn't mention it.
+            \(fallbackInstruction)
             The "Never filter" list below (personal correspondence, colleagues, IT/security alerts, codes, shipping, receipts) still applies unless the note explicitly asks to filter that exact kind of mail.
 
             """
@@ -351,7 +372,11 @@ public enum PromptBuilder {
             out += "\n\nUser Training Examples (prioritize these preferences):\n\(examples)"
         }
         if hasCustomNote, let senderNote {
-            out += "\n\nReminder: apply the Custom User Note above for \(senderNote.sender) only to emails it covers. Never filter an email just because the note doesn't mention it."
+            if isAlwaysAllowed {
+                out += "\n\nReminder: \(senderNote.sender) is on Always Allow — keep in Inbox (shouldFilter = false) unless the Custom User Note above explicitly asks to filter this email."
+            } else {
+                out += "\n\nReminder: apply the Custom User Note above for \(senderNote.sender) only to emails it covers. Never filter an email just because the note doesn't mention it."
+            }
         }
         return out
     }

@@ -1126,4 +1126,49 @@ struct MailFilter150Tests {
         #expect(otherRow?.reason.hasPrefix("In Junk (server filter) · ") == true)
         #expect(bridge.moveCalls == 1)
     }
+
+    @Test("1.5.26: Always Allow + Smart Note defaults to Keep unless Smart Note explicitly filters")
+    func alwaysAllowWithSmartNoteDefaultsToKeep() {
+        let settings = FilterSettings(alwaysAllow: ["us.travel.example"])
+        #expect(PromptBuilder.isInAlwaysAllow("deals@us.travel.example", settings: settings))
+        #expect(!PromptBuilder.isInAlwaysAllow("other@example.com", settings: settings))
+
+        let note = SenderNote(sender: "deals@us.travel.example", displayName: "Travel", note: "Send New Orleans deals to Archive")
+        let instr = PromptBuilder.buildInstructions(
+            rules: FilterRule.defaults,
+            trainedExamples: [],
+            forSender: "deals@us.travel.example",
+            subject: "$99 Chicago hotel",
+            senderNote: note,
+            isAlwaysAllowed: true
+        )
+        #expect(instr.contains("DEFAULT to KEEP IN INBOX"))
+        #expect(!instr.contains("decide with the rules below"))
+
+        let generalRuleTitle = FilterRule.defaults.first?.title ?? "Promos"
+        let blockedByGeneralRule = AIClassifier.finalize(
+            shouldFilter: true,
+            matchedRule: generalRuleTitle,
+            reason: "Retail sale promotion",
+            confidence: 95,
+            rules: FilterRule.defaults,
+            engine: "AI + Note",
+            hasCustomNote: true,
+            isAlwaysAllowedWithNote: true
+        )
+        #expect(blockedByGeneralRule.shouldFilter == false)
+
+        let matchedNote = AIClassifier.finalize(
+            shouldFilter: true,
+            matchedRule: "Custom User Note",
+            reason: "Matched New Orleans filter note",
+            confidence: 95,
+            rules: FilterRule.defaults,
+            engine: "AI + Note",
+            hasCustomNote: true,
+            isAlwaysAllowedWithNote: true
+        )
+        #expect(matchedNote.shouldFilter == true)
+        #expect(matchedNote.matchedRule == "Custom User Note")
+    }
 }
