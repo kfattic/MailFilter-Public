@@ -1170,5 +1170,20 @@ struct MailFilter150Tests {
         )
         #expect(matchedNote.shouldFilter == true)
         #expect(matchedNote.matchedRule == "Custom User Note")
+
+        // 1.5.27: Smart Note with Filter After (N days) keeps fresh emails even if a general newsletter rule matched.
+        let recentNote = SenderNote(sender: "notify@club.example", displayName: "Club", note: "Only need recent ones.", retentionDays: 14)
+        #expect(PromptBuilder.effectiveRetentionDays(recentNote) == 14)
+        let freshBlocked = AIClassifier.finalize(
+            shouldFilter: true,
+            matchedRule: generalRuleTitle,
+            reason: "Holiday event invitation",
+            confidence: 95,
+            rules: FilterRule.defaults,
+            engine: "AI + Note",
+            hasCustomNote: false,
+            isAlwaysAllowedWithNote: true
+        )
+        #expect(freshBlocked.shouldFilter == false)
     }
 }

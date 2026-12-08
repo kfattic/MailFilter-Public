@@ -165,7 +165,7 @@ public struct AIClassifier: Classifying, Sendable {
             return ClassificationResult(
                 shouldFilter: false,
                 matchedRule: nil,
-                reason: "Always Allow sender (Smart Note did not filter)",
+                reason: "Kept by Always Allow / Smart Note",
                 confidence: conf,
                 engineUsed: engine,
                 latencyMs: latencyMs,
@@ -263,7 +263,11 @@ public struct AIClassifier: Classifying, Sendable {
         }
 
         let isAlwaysAllowed = PromptBuilder.isInAlwaysAllow(message.senderEmail, settings: settings)
-        let isAlwaysAllowedWithNote = isAlwaysAllowed && activeNote != nil
+        let ageDays = max(0, Int(Date().timeIntervalSince(message.receivedAt) / 86400))
+        let withinRetentionWindow = activeNote
+            .flatMap(PromptBuilder.effectiveRetentionDays)
+            .map { $0 > 0 && ageDays <= $0 } ?? false
+        let isAlwaysAllowedWithNote = (isAlwaysAllowed && activeNote != nil) || withinRetentionWindow
         let noteAllowsFilter = activeNote.map(PromptBuilder.noteHasFilterIntent) ?? false
 
         let instructions = PromptBuilder.buildInstructions(
@@ -273,7 +277,7 @@ public struct AIClassifier: Classifying, Sendable {
             subject: message.subject,
             nuancedDomains: settings.nuancedDomains,
             senderNote: activeNote,
-            isAlwaysAllowed: isAlwaysAllowed
+            isAlwaysAllowed: isAlwaysAllowed || withinRetentionWindow
         )
         let prompt = PromptBuilder.buildUserPrompt(message: message)
         let engineTag = (activeNote != nil || isNuanced) ? "AI + Note" : "Apple Intelligence"
@@ -316,7 +320,7 @@ public struct AIClassifier: Classifying, Sendable {
                         subject: message.subject,
                         nuancedDomains: settings.nuancedDomains,
                         senderNote: activeNote,
-                        isAlwaysAllowed: isAlwaysAllowed
+                        isAlwaysAllowed: isAlwaysAllowed || withinRetentionWindow
                     )
                     let slimSession = LanguageModelSession(
                         model: SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations),
