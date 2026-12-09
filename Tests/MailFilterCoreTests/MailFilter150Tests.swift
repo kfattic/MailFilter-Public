@@ -1185,5 +1185,28 @@ struct MailFilter150Tests {
             isAlwaysAllowedWithNote: true
         )
         #expect(freshBlocked.shouldFilter == false)
+
+        // 1.5.28 P1: invented rule name with filter-intent note must still Keep for Always Allow + note.
+        let p1 = AIClassifier.finalize(
+            shouldFilter: true,
+            matchedRule: "Marketing",
+            reason: "Promo",
+            confidence: 95,
+            rules: [],
+            engine: "test",
+            hasCustomNote: true,
+            isAlwaysAllowedWithNote: true
+        )
+        #expect(p1.shouldFilter == false)
+
+        // 1.5.28: fallback "Kept: ..." results must stay .leave in JunkCheck.
+        let fallbackJunk = ClassificationResult(
+            shouldFilter: false,
+            matchedRule: nil,
+            reason: "Kept: no enabled rule matched",
+            confidence: 95,
+            engineUsed: "Apple Intelligence"
+        )
+        #expect(JunkCheck.verdict(for: fallbackJunk) == .leave)
     }
 }

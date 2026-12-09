@@ -150,22 +150,25 @@ public struct AIClassifier: Classifying, Sendable {
                 traceNote: traceNote
             )
         }
+        if isAlwaysAllowedWithNote {
+            let literal = matchedRule.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard literal.caseInsensitiveCompare("Custom User Note") == .orderedSame else {
+                return ClassificationResult(
+                    shouldFilter: false,
+                    matchedRule: nil,
+                    reason: "Kept by Always Allow / Smart Note",
+                    confidence: conf,
+                    engineUsed: engine,
+                    latencyMs: latencyMs,
+                    traceNote: traceNote
+                )
+            }
+        }
         guard let rule = resolveRule(matchedRule, in: rules) ?? (hasCustomNote ? "Custom User Note" : nil) else {
             return ClassificationResult(
                 shouldFilter: false,
                 matchedRule: nil,
                 reason: "Kept: no enabled rule matched",
-                confidence: conf,
-                engineUsed: engine,
-                latencyMs: latencyMs,
-                traceNote: traceNote
-            )
-        }
-        if isAlwaysAllowedWithNote && rule != "Custom User Note" {
-            return ClassificationResult(
-                shouldFilter: false,
-                matchedRule: nil,
-                reason: "Kept by Always Allow / Smart Note",
                 confidence: conf,
                 engineUsed: engine,
                 latencyMs: latencyMs,

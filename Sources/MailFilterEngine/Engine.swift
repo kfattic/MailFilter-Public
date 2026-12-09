@@ -885,7 +885,7 @@ public final class Engine {
                 for (msg, result) in trustedCandidates {
                     if verified(msg) {
                         if dryRun || paused {
-                            addFinding(msg, result, note: "Found in \(junk) · trusted sender verified (dry run)")
+                            addFinding(msg, result, note: "Found in \(junk) · trusted sender verified (\(dryRun ? "dry run" : "paused"))")
                         } else if await autoRescueFromJunk(msg, result, account: account, junk: junk) {
                             rescued += 1
                         } else {

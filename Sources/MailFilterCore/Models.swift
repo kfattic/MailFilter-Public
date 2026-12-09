@@ -544,7 +544,7 @@ public enum JunkCheck {
             return result.reason == "Replied thread protected" ? .wanted : .needsAuth
         }
         let reason = result.reason.lowercased()
-        if reason.contains("declined") || result.traceNote.contains("error=") { return .leave }
+        if reason.contains("declined") || reason.contains("no enabled rule matched") || reason.contains("low confidence") || result.traceNote.contains("error=") { return .leave }
         return result.confidence >= minAIConfidence ? .wanted : .leave
     }
 
