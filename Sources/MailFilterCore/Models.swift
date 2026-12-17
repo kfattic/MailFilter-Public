@@ -573,3 +573,31 @@ public enum JunkCheck {
         return nil
     }
 }
+
+/// 1.5.29: Widen Inbox scan lookback + fetch limit after sleep/offline gaps so missed mail is caught automatically.
+public enum InboxCatchUp {
+    public static let maxDays = 30
+    public static let overlapHours = 6
+    public static let minGapHours = 2
+    public static let catchUpFetchLimit = 150
+
+    public static func parameters(
+        lastActive: Date?,
+        maxAgeHours: Int,
+        maxMessagesPerAccount: Int,
+        manual: Bool,
+        forceCatchUp: Bool = false,
+        now: Date = Date()
+    ) -> (maxAgeHours: Int, fetchLimit: Int, isCatchUp: Bool) {
+        let gapHours = lastActive.map { max(0, now.timeIntervalSince($0) / 3600.0) } ?? 0
+        let shouldCatchUp = (gapHours >= Double(minGapHours) && gapHours > Double(maxAgeHours))
+            || (forceCatchUp && gapHours >= Double(minGapHours))
+        if shouldCatchUp {
+            let effectiveHours = max(maxAgeHours, min(maxDays * 24, Int(ceil(gapHours)) + overlapHours))
+            let effectiveLimit = min(200, max(maxMessagesPerAccount, catchUpFetchLimit))
+            return (effectiveHours, effectiveLimit, true)
+        }
+        let normalLimit = manual ? maxMessagesPerAccount : min(maxMessagesPerAccount, 15)
+        return (maxAgeHours, normalLimit, false)
+    }
+}

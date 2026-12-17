@@ -158,6 +158,9 @@ public final class Engine {
     private var persistTask: Task<Void, Never>?
     private var backoffUntilByAccount: [String: Date] = [:]
     private var mailKitObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var wakeCatchUpTask: Task<Void, Never>?
+    private var lastActiveAt: Date?
     private var lastExtensionConfigData: Data?
     private var isBootstrapped = false
 
@@ -178,6 +181,7 @@ public final class Engine {
         let state = store.load()
         let hadLegacyErrors = state.decisions.contains { $0.status == .error }
         applyLoadedState(state)
+        let launchLastActive = lastActiveAt
         isBootstrapped = true
         MailKitDropBox.writeHeartbeat(to: configContainerDirectory)
         syncExtensionConfig()
@@ -189,11 +193,22 @@ public final class Engine {
         startPollingLoop()
         startQueueRetryLoop()
         startMailKitListener()
+        startWakeObserver()
         Task {
             await drainMailKitDropBox()
         }
         if !autoRetryCandidates().isEmpty {
             scheduleQueuedMoveFlush(delaySeconds: 3)
+        }
+        if !paused,
+           InboxCatchUp.parameters(
+               lastActive: launchLastActive,
+               maxAgeHours: maxAgeHours,
+               maxMessagesPerAccount: maxMessagesPerAccount,
+               manual: false,
+               forceCatchUp: true
+           ).isCatchUp {
+            scheduleCatchUpScan(gapReference: launchLastActive, delaySeconds: 10)
         }
     }
 
@@ -416,6 +431,12 @@ public final class Engine {
         seenOrder = state.seenMessageIDs
         seenMessageIDs = Set(state.seenMessageIDs)
         lastScanDate = state.lastScanDate
+        let newestDecisionDate = decisions.map(\.processedAt).max()
+        if let s = state.lastScanDate, let d = newestDecisionDate {
+            lastActiveAt = max(s, d)
+        } else {
+            lastActiveAt = state.lastScanDate ?? newestDecisionDate
+        }
         junkFindings = state.junkFindings ?? []
         junkLastCheck = state.junkLastCheck ?? [:]
         checkedJunkOrder = state.checkedJunkIDs ?? []
@@ -524,7 +545,12 @@ public final class Engine {
         await scanNow(manual: true)
     }
 
-    public func scanNow(manual: Bool = true) async {
+    public func catchUpMissedMail(days: Int = 7) async {
+        let since = Date().addingTimeInterval(-Double(max(1, days)) * 86_400)
+        await scanNow(manual: true, catchUpSince: since)
+    }
+
+    public func scanNow(manual: Bool = true, catchUpSince: Date? = nil) async {
         guard !isScanning else { return }
         if manual {
             backoffUntilByAccount.removeAll()
@@ -574,6 +600,16 @@ public final class Engine {
         }
 
         let settingsSnapshot = currentSettings()
+        let scanParams = InboxCatchUp.parameters(
+            lastActive: catchUpSince ?? lastActiveAt,
+            maxAgeHours: settingsSnapshot.maxAgeHours,
+            maxMessagesPerAccount: settingsSnapshot.maxMessagesPerAccount,
+            manual: manual,
+            forceCatchUp: catchUpSince != nil
+        )
+        if scanParams.isCatchUp {
+            store.appendLog("CATCHUP scanning up to \(scanParams.fetchLimit) msgs / \(scanParams.maxAgeHours)h per account")
+        }
         var newlyScored = 0
         var movedOrWouldMove = 0
         var hadAccountError = false
@@ -584,15 +620,15 @@ public final class Engine {
                 continue
             }
 
-            statusLine = "Reading \(account.shortTag) headers…"
-            let fetchLimit = manual ? settingsSnapshot.maxMessagesPerAccount : min(settingsSnapshot.maxMessagesPerAccount, 15)
+            statusLine = scanParams.isCatchUp ? "Catching up \(account.shortTag)…" : "Reading \(account.shortTag) headers…"
+            let fetchLimit = scanParams.fetchLimit
             let skipIDs = Array(seenOrder.suffix(50))
 
             do {
                 let headers = try await mailBridge.fetchRecentInboxHeaders(
                     accountName: account.id,
                     maxCount: fetchLimit,
-                    maxAgeHours: settingsSnapshot.maxAgeHours,
+                    maxAgeHours: scanParams.maxAgeHours,
                     skipIDs: skipIDs
                 )
                 backoffUntilByAccount[account.id] = nil
@@ -675,7 +711,7 @@ public final class Engine {
                 if !settingsSnapshot.dryRun && !toMoveIDs.isEmpty {
                     isMovingQueued = true
                     defer { isMovingQueued = false }
-                    let scanWindow = max(60, settingsSnapshot.maxMessagesPerAccount + 20)
+                    let scanWindow = max(60, scanParams.fetchLimit + 20)
                     let outcome = await moveInBatches(
                         ids: toMoveIDs, accountName: account.id, destination: account.destinationFolder,
                         scanWindow: scanWindow, timeoutSeconds: 25,
@@ -701,7 +737,11 @@ public final class Engine {
             }
         }
 
-        lastScanDate = Date()
+        if !hadAccountError {
+            let now = Date()
+            lastScanDate = now
+            lastActiveAt = now
+        }
         if manual || lastJunkCheckRun.map({ Date().timeIntervalSince($0) >= JunkCheck.autoIntervalSeconds }) ?? true {
             lastJunkCheckRun = Date()
             await checkJunkFolders(settings: settingsSnapshot)
@@ -1666,6 +1706,7 @@ public final class Engine {
         lastMailKitTriggerDate = Date()
         mailKitTriggerCount += 1
         guard !paused else { return }
+        lastActiveAt = Date()
 
         let run = RunLog("mailkit", store: store)
         var outcome = "ignored"
@@ -1683,21 +1724,29 @@ public final class Engine {
             }
             defer { release(event.messageID) }
 
-            upsertDecision(pre)
-            recordSubscriptionIfPresent(event: event, decision: pre)
-            if pre.status == .kept {
-                await handleServerJunkIfNeeded(event: event, decision: pre)
+            var stored = pre
+            if stored.status == .wouldMove && !dryRun && !paused {
+                stored.autoMoveAttempts = stored.autoMoveAttempts ?? 1
+                stored.autoMoveFirstTry = stored.autoMoveFirstTry ?? Date()
             }
-            markSeen(pre.messageID)
+            upsertDecision(stored)
+            recordSubscriptionIfPresent(event: event, decision: stored)
+            if stored.status == .kept {
+                await handleServerJunkIfNeeded(event: event, decision: stored)
+            }
+            markSeen(stored.messageID)
             schedulePersistState()
-            if pre.status == .moved {
+            if stored.status == .wouldMove && !dryRun && !paused {
+                scheduleQueuedMoveFlush(delaySeconds: 1.5)
+            }
+            if stored.status == .moved {
                 clearAlert()
-                statusLine = "MailKit moved 1 (\(pre.accountTag))"
-                store.appendLog("MAILKIT-NATIVE [\(pre.accountTag)] \(pre.logRef) moved -> \(pre.destinationFolder) engine=\(pre.engineUsed ?? "-")")
+                statusLine = "MailKit moved 1 (\(stored.accountTag))"
+                store.appendLog("MAILKIT-NATIVE [\(stored.accountTag)] \(stored.logRef) moved -> \(stored.destinationFolder) engine=\(stored.engineUsed ?? "-")")
                 outcome = "moved (native)"
             } else {
-                store.appendLog("MAILKIT-NATIVE [\(pre.accountTag)] \(pre.logRef) \(pre.status.rawValue) engine=\(pre.engineUsed ?? "-")")
-                outcome = "\(pre.status.rawValue) (native)"
+                store.appendLog("MAILKIT-NATIVE [\(stored.accountTag)] \(stored.logRef) \(stored.status.rawValue) engine=\(stored.engineUsed ?? "-")")
+                outcome = "\(stored.status.rawValue) (native)"
             }
             return
         }
@@ -2102,6 +2151,43 @@ public final class Engine {
         }
     }
 
+    private func startWakeObserver() {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                MailKitDropBox.writeHeartbeat(to: self.configContainerDirectory)
+                let gapReference = self.lastActiveAt
+                guard !self.paused else { return }
+                let check = InboxCatchUp.parameters(
+                    lastActive: gapReference,
+                    maxAgeHours: self.maxAgeHours,
+                    maxMessagesPerAccount: self.maxMessagesPerAccount,
+                    manual: false,
+                    forceCatchUp: true
+                )
+                if check.isCatchUp {
+                    self.scheduleCatchUpScan(gapReference: gapReference, delaySeconds: 15)
+                }
+            }
+        }
+    }
+
+    private func scheduleCatchUpScan(gapReference: Date?, delaySeconds: Double) {
+        wakeCatchUpTask?.cancel()
+        wakeCatchUpTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard !Task.isCancelled, let self, !self.paused else { return }
+            await self.scanNow(manual: false, catchUpSince: gapReference)
+        }
+    }
+
     private func startQueueRetryLoop() {
         queueRetryTask?.cancel()
         queueRetryTask = Task { [weak self] in
@@ -2115,6 +2201,7 @@ public final class Engine {
                 }
                 self.updateDockBadge()
                 if self.paused { continue }
+                self.lastActiveAt = Date()
                 if !self.dryRun && !self.autoRetryCandidates().isEmpty {
                     await self.processPendingMoves(manual: false)
                 }

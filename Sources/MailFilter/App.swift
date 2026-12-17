@@ -11,8 +11,10 @@ extension EnvironmentValues {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var appRun: RunLog?
+    private var isDuplicateInstance = false
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard !isDuplicateInstance else { return }
         Engine.shared.flushStateSync()
         Engine.shared.clearExtensionHeartbeat()
         appRun?.finish("quit")
@@ -20,6 +22,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            if NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains(where: { $0.processIdentifier != myPID }) {
+                isDuplicateInstance = true
+                FilterStore().appendLog("WARN  duplicate MailFilter instance exiting (pid \(myPID))")
+                NSApp.terminate(nil)
+                return
+            }
+        }
         let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         appRun = RunLog("app \(v)", store: FilterStore())
         NSApp.setActivationPolicy(.regular)
@@ -93,6 +104,11 @@ struct MailFilterApp: App {
 
                 Button("Rescan Recent Inbox") {
                     Task { await engine.rescanRecent() }
+                }
+                .disabled(engine.isScanning)
+
+                Button("Catch Up Last 7 Days") {
+                    Task { await engine.catchUpMissedMail(days: 7) }
                 }
                 .disabled(engine.isScanning)
 

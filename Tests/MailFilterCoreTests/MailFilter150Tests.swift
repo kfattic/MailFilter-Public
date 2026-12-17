@@ -1209,4 +1209,126 @@ struct MailFilter150Tests {
         )
         #expect(JunkCheck.verdict(for: fallbackJunk) == .leave)
     }
+
+    @Test("1.5.29: InboxCatchUp widens lookback and fetchLimit after offline/sleep gap")
+    func inboxCatchUpParameters() {
+        let now = Date()
+        let threeDaysAgo = now.addingTimeInterval(-72 * 3600)
+        let widened = InboxCatchUp.parameters(lastActive: threeDaysAgo, maxAgeHours: 12, maxMessagesPerAccount: 50, manual: false, now: now)
+        #expect(widened.isCatchUp == true)
+        #expect(widened.maxAgeHours == 78)
+        #expect(widened.fetchLimit == 150)
+
+        let sixtyDaysAgo = now.addingTimeInterval(-60 * 86_400)
+        let capped = InboxCatchUp.parameters(lastActive: sixtyDaysAgo, maxAgeHours: 12, maxMessagesPerAccount: 50, manual: false, now: now)
+        #expect(capped.isCatchUp == true)
+        #expect(capped.maxAgeHours == 720)
+        #expect(capped.fetchLimit == 150)
+
+        let fiveMinAgo = now.addingTimeInterval(-300)
+        let normalAuto = InboxCatchUp.parameters(lastActive: fiveMinAgo, maxAgeHours: 12, maxMessagesPerAccount: 50, manual: false, now: now)
+        #expect(normalAuto.isCatchUp == false)
+        #expect(normalAuto.maxAgeHours == 12)
+        #expect(normalAuto.fetchLimit == 15)
+    }
+
+    @MainActor
+    @Test("1.5.29: Engine catch-up scan passes widened lookback/limit and preserves lastScanDate on error")
+    func engineCatchUpScanAndErrorPreservation() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mf-catchup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let store = FilterStore(baseDirectory: tmp)
+        let bridge = CatchUpBridge1529()
+        let classifier = CatchUpClassifier1529()
+        let engine = Engine(store: store, mailBridge: bridge, classifier: classifier, dropBoxDirectory: tmp.appendingPathComponent("dropbox"))
+
+        let oldScan = Date().addingTimeInterval(-72 * 3600)
+        let acct = AccountConfig(id: "Personal", displayName: "Personal", emailHint: "user@example.com", enabled: true, destinationFolder: "Archive", availableFolders: ["INBOX", "Archive"])
+        let settings = FilterSettings(dryRun: false, paused: false, pollIntervalSeconds: 0, maxMessagesPerAccount: 50, maxAgeHours: 12, accounts: [acct])
+        engine.applyLoadedStateForTesting(PersistedState(settings: settings, decisions: [], seenMessageIDs: [], lastScanDate: oldScan))
+
+        bridge.shouldThrow = true
+        await engine.scanNow(manual: false, catchUpSince: oldScan)
+        #expect(bridge.lastMaxAgeHours >= 78)
+        #expect(bridge.lastMaxCount == 150)
+        #expect(engine.lastScanDate == oldScan)
+
+        bridge.shouldThrow = false
+        bridge.messages = [
+            IncomingMessage(messageID: "<catchup-1@example.com>", accountName: "Personal", senderRaw: "Promo <promo@example.com>", senderName: "Promo", senderEmail: "promo@example.com", subject: "50% off sale", snippet: "", receivedAt: Date().addingTimeInterval(-36 * 3600), wasRepliedTo: false)
+        ]
+        await engine.scanNow(manual: true, catchUpSince: oldScan)
+        #expect(bridge.movedBatches.contains("<catchup-1@example.com>"))
+        #expect((engine.lastScanDate ?? oldScan) > oldScan)
+    }
+
+    @MainActor
+    @Test("1.5.29: MailKit precomputed wouldMove auto-queues when live mode is active")
+    func mailKitPrecomputedWouldMoveAutoQueues() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mf-mkqueue-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let store = FilterStore(baseDirectory: tmp)
+        let engine = Engine(store: store, mailBridge: CatchUpBridge1529(), classifier: CatchUpClassifier1529(), dropBoxDirectory: tmp.appendingPathComponent("dropbox"))
+        let acct = AccountConfig(id: "Personal", displayName: "Personal", emailHint: "user@example.com", enabled: true, destinationFolder: "Archive", availableFolders: ["INBOX", "Archive"])
+        let settings = FilterSettings(dryRun: false, paused: false, accounts: [acct])
+        engine.applyLoadedStateForTesting(PersistedState(settings: settings))
+
+        let pre = FilterDecision(
+            messageID: "<mk-wouldmove@example.com>",
+            accountName: "Personal",
+            accountTag: "Personal",
+            senderName: "Deals",
+            senderEmail: "deals@example.com",
+            subject: "Flash Sale",
+            receivedAt: Date(),
+            status: .wouldMove,
+            matchedRule: "Marketing & Promos",
+            reason: "Retail sale promotion",
+            confidence: 95,
+            destinationFolder: "Archive",
+            engineUsed: "Apple Intelligence"
+        )
+        let event = MailKitIncomingEvent(
+            messageID: "<mk-wouldmove@example.com>",
+            senderRaw: "Deals <deals@example.com>",
+            subject: "Flash Sale",
+            recipientEmails: ["user@example.com"],
+            receivedAt: Date(),
+            precomputedDecision: pre
+        )
+        await engine.handleMailKitEvent(event)
+        let stored = engine.decisions.first(where: { $0.messageID == "<mk-wouldmove@example.com>" })
+        #expect(stored?.autoMoveAttempts == 1)
+    }
+}
+
+final class CatchUpBridge1529: MailBridging, @unchecked Sendable {
+    var shouldThrow = false
+    var messages: [IncomingMessage] = []
+    var lastMaxCount: Int = 0
+    var lastMaxAgeHours: Int = 0
+    var movedBatches: [String] = []
+
+    func isMailRunning() -> Bool { true }
+    func discoverAccounts() async throws -> [AccountConfig] { [] }
+    func fetchRecentInboxHeaders(accountName: String, maxCount: Int, maxAgeHours: Int, skipIDs: [String]) async throws -> [IncomingMessage] {
+        lastMaxCount = maxCount
+        lastMaxAgeHours = maxAgeHours
+        if shouldThrow { throw MailBridgeError.scriptFailed("Simulated timeout") }
+        return messages
+    }
+    func fetchMessageSnippetResult(messageID: String, accountName: String) async -> MailBridge.SnippetResult { .text("50% off") }
+    func moveMessage(messageID: String, accountName: String, fromMailbox: String, toMailbox: String, scanWindow: Int, timeoutSeconds: Int) async throws {}
+    func moveMessagesBatch(messageIDs: [String], accountName: String, fromMailbox: String, toMailbox: String, maxMoves: Int, scanWindow: Int, timeoutSeconds: Int) async throws -> [String] {
+        movedBatches.append(contentsOf: messageIDs)
+        return messageIDs
+    }
+    func openMessage(messageID: String, accountName: String, mailboxName: String) async throws {}
+    func fetchSentRecipients(limit: Int) async throws -> [String] { [] }
+}
+
+struct CatchUpClassifier1529: Classifying {
+    func classify(message: IncomingMessage, settings: FilterSettings) async throws -> ClassificationResult {
+        ClassificationResult(shouldFilter: true, matchedRule: "Marketing & Promos", reason: "Retail sale", confidence: 95, engineUsed: "Apple Intelligence")
+    }
 }
